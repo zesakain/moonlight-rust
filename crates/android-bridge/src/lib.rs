@@ -3,6 +3,8 @@
 //! All `unsafe` pointer dereferences are isolated in this crate and documented with
 //! explicit null-pointer and UTF-8 validation checks.
 
+pub mod jni_exports;
+
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
@@ -59,7 +61,11 @@ enum BridgePacketDto {
     InvokeSoftwareKeyboard,
 }
 
-fn events_to_json(events: &[DispatchEvent], ref_width: i16, ref_height: i16) -> *mut c_char {
+pub(crate) fn events_to_json_string(
+    events: &[DispatchEvent],
+    ref_width: i16,
+    ref_height: i16,
+) -> String {
     let dtos: Vec<BridgePacketDto> = events
         .iter()
         .filter_map(|ev| match ev {
@@ -131,7 +137,11 @@ fn events_to_json(events: &[DispatchEvent], ref_width: i16, ref_height: i16) -> 
         })
         .collect();
 
-    let json = serde_json::to_string(&dtos).unwrap_or_else(|_| "[]".to_string());
+    serde_json::to_string(&dtos).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn events_to_json(events: &[DispatchEvent], ref_width: i16, ref_height: i16) -> *mut c_char {
+    let json = events_to_json_string(events, ref_width, ref_height);
     CString::new(json)
         .map(CString::into_raw)
         .unwrap_or(std::ptr::null_mut())

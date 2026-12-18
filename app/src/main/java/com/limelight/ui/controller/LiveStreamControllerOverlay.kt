@@ -162,7 +162,7 @@ fun LiveStreamControllerOverlay(
 
     DisposableEffect(Unit) {
         onDispose {
-            dispatcher.releaseAll()
+            dispatcher.destroy()
         }
     }
 
@@ -439,7 +439,7 @@ fun LiveStreamControllerOverlay(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            "Virtual Controller Settings",
+                            if (com.limelight.rust.RustBridge.isNativeLoaded) "Virtual Controller · Rust JNI" else "Virtual Controller Settings",
                             style = MaterialTheme.typography.titleMedium,
                             color = palette.textPrimary,
                             modifier = Modifier.weight(1f),
