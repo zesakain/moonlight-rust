@@ -48,9 +48,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
+import android.content.Intent
 import android.preference.PreferenceManager
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.platform.LocalContext
 import com.limelight.binding.audio.AndroidAudioRenderer
+import com.limelight.preferences.StreamSettings
 import com.limelight.rust.OperatingMode
 import com.limelight.ui.shaders.lunarGlassSurface
 import com.limelight.ui.theme.LocalLunarPalette
@@ -297,13 +301,15 @@ fun SettingsScreen(
 ) {
     val palette = LocalLunarPalette.current
     val context = LocalContext.current
+    val prefs = remember { PreferenceManager.getDefaultSharedPreferences(context) }
     var search by remember { mutableStateOf("") }
-    var audioOnServer by remember {
-        mutableStateOf(
-            PreferenceManager.getDefaultSharedPreferences(context)
-                .getBoolean("checkbox_host_audio", false)
-        )
-    }
+    var audioOnServer by remember { mutableStateOf(prefs.getBoolean("checkbox_host_audio", false)) }
+    var resolution by remember { mutableStateOf(prefs.getString("list_resolution", "1280x720") ?: "1280x720") }
+    var fps by remember { mutableStateOf(prefs.getString("list_fps", "60") ?: "60") }
+    var bitrateKbps by remember { mutableStateOf(prefs.getInt("seekbar_bitrate_kbps", 20000).coerceIn(5000, 150000)) }
+    var videoFormat by remember { mutableStateOf(prefs.getString("video_format", "auto") ?: "auto") }
+    var enableHdr by remember { mutableStateOf(prefs.getBoolean("checkbox_enable_hdr", false)) }
+    var perfOverlay by remember { mutableStateOf(prefs.getBoolean("checkbox_enable_perf_overlay", false)) }
 
     LazyColumn(
         modifier = Modifier
@@ -329,6 +335,99 @@ fun SettingsScreen(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+        }
+
+        if ("video resolution fps bitrate codec hdr performance stream quality".contains(search.lowercase()) || search.isBlank()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.medium)
+                        .lunarGlassSurface()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("Video & Streaming Quality", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+
+                    Text("Resolution", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    ) {
+                        listOf("1280x720" to "720p", "1920x1080" to "1080p", "2560x1440" to "1440p", "3840x2160" to "4K", "Native" to "Native").forEach { (value, label) ->
+                            FilterChip(
+                                selected = resolution == value,
+                                onClick = {
+                                    resolution = value
+                                    prefs.edit().putString("list_resolution", value).apply()
+                                },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+
+                    Text("Frame Rate (FPS)", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    ) {
+                        listOf("30", "60", "90", "120").forEach { f ->
+                            FilterChip(
+                                selected = fps == f,
+                                onClick = {
+                                    fps = f
+                                    prefs.edit().putString("list_fps", f).apply()
+                                },
+                                label = { Text("$f FPS") },
+                            )
+                        }
+                    }
+
+                    Text("Video Bitrate: ${bitrateKbps / 1000} Mbps", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                    Slider(
+                        value = bitrateKbps.toFloat(),
+                        onValueChange = {
+                            bitrateKbps = (it.toInt() / 1000) * 1000
+                            prefs.edit().putInt("seekbar_bitrate_kbps", bitrateKbps).apply()
+                        },
+                        valueRange = 5000f..150000f,
+                    )
+
+                    Text("Video Codec", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    ) {
+                        listOf("auto" to "Auto", "forceh264" to "H.264", "forceh265" to "HEVC", "forceav1" to "AV1").forEach { (value, label) ->
+                            FilterChip(
+                                selected = videoFormat == value,
+                                onClick = {
+                                    videoFormat = value
+                                    prefs.edit().putString("video_format", value).apply()
+                                },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+
+                    SettingToggleRow("Enable HDR", "Experimental HDR10 streaming", enableHdr) {
+                        enableHdr = it
+                        prefs.edit().putBoolean("checkbox_enable_hdr", it).apply()
+                    }
+                    SettingToggleRow("Performance Overlay", "Show live FPS, decode latency & packet loss", perfOverlay) {
+                        perfOverlay = it
+                        prefs.edit().putBoolean("checkbox_enable_perf_overlay", it).apply()
+                    }
+
+                    FilterChip(
+                        selected = true,
+                        onClick = {
+                            context.startActivity(Intent(context, StreamSettings::class.java))
+                        },
+                        label = { Text("Open All Advanced Moonlight Settings") },
+                    )
+                }
+            }
         }
 
         if ("audio sound server client pc hp speaker".contains(search.lowercase()) || search.isBlank()) {
