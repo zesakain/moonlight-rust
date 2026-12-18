@@ -36,8 +36,14 @@ class NvHttpClient(
     )
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    // Pairing requests block on Sunshine/Apollo while waiting for user PIN entry
+    private val pairingHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
         .build()
 
     private val httpsClient: OkHttpClient by lazy {
@@ -45,8 +51,18 @@ class NvHttpClient(
         OkHttpClient.Builder()
             .sslSocketFactory(sslCtx.socketFactory, trustManager)
             .hostnameVerifier(HostnameVerifier { _, _ -> true })
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val pairingHttpsClient: OkHttpClient by lazy {
+        val (sslCtx, trustManager) = identity.createSslContext(serverCert)
+        OkHttpClient.Builder()
+            .sslSocketFactory(sslCtx.socketFactory, trustManager)
+            .hostnameVerifier(HostnameVerifier { _, _ -> true })
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
             .build()
     }
 
@@ -176,7 +192,12 @@ class NvHttpClient(
                         } else {
                             "${req.path}?${req.query}"
                         }
-                        val responseText = if (req.useHttps) getHttps(fullPath) else getHttp(fullPath)
+                        Log.i(TAG, "Pairing step: ${req.path} (https=${req.useHttps})")
+                        val responseText = if (req.useHttps) {
+                            getHttps(fullPath, pairing = true)
+                        } else {
+                            getHttp(fullPath, pairing = true)
+                        }
                         prevBody = responseText.toByteArray(Charsets.UTF_8)
                     }
                     else -> return PairOutcome(false, errorMessage = "Pairing failed (status=${step.status})")
@@ -190,18 +211,20 @@ class NvHttpClient(
         }
     }
 
-    private fun getHttp(path: String): String {
+    private fun getHttp(path: String, pairing: Boolean = false): String {
         val url = "http://${hostForUrl()}:$httpPort$path"
         val req = Request.Builder().url(url).get().build()
-        httpClient.newCall(req).execute().use { resp ->
+        val client = if (pairing) pairingHttpClient else httpClient
+        client.newCall(req).execute().use { resp ->
             return resp.body?.string().orEmpty()
         }
     }
 
-    private fun getHttps(path: String): String {
+    private fun getHttps(path: String, pairing: Boolean = false): String {
         val url = "https://${hostForUrl()}:$httpsPort$path"
         val req = Request.Builder().url(url).get().build()
-        httpsClient.newCall(req).execute().use { resp ->
+        val client = if (pairing) pairingHttpsClient else httpsClient
+        client.newCall(req).execute().use { resp ->
             return resp.body?.string().orEmpty()
         }
     }

@@ -202,8 +202,17 @@ class HostManager(private val context: Context) {
                             if (hosts.containsKey(uuid)) continue
                             val name = c.getString(1) ?: "Sunshine Host"
                             val addressesJson = c.getString(2) ?: "{}"
-                            val mac = c.getString(3)
-                            val certPem = c.getString(4)
+                            val mac = if (c.isNull(3)) null else c.getString(3)
+                            val certPem = if (c.isNull(4)) {
+                                null
+                            } else {
+                                val derBytes = c.getBlob(4)
+                                if (derBytes != null && derBytes.isNotEmpty()) {
+                                    ClientIdentity.encodePem("CERTIFICATE", derBytes)
+                                } else {
+                                    null
+                                }
+                            }
                             if (!certPem.isNullOrBlank()) {
                                 File(certDir, "$uuid.pem").writeText(certPem)
                             }
@@ -220,6 +229,7 @@ class HostManager(private val context: Context) {
                                     paired = !certPem.isNullOrBlank(),
                                     serverCertPem = certPem,
                                 )
+                                Log.i(TAG, "Migrated legacy host from computers4.db: $name ($addr:$port, paired=${!certPem.isNullOrBlank()})")
                             }
                         }
                     }
@@ -252,11 +262,27 @@ class HostManager(private val context: Context) {
     }
 
     private fun loadOrCreateUniqueId(): String {
+        // Match legacy IdentityManager.java file path (`filesDir/uniqueid`) so existing Sunshine pairings remain valid!
+        val uidFile = File(context.filesDir, "uniqueid")
+        if (uidFile.exists()) {
+            val fromFile = uidFile.readText().trim()
+            if (fromFile.length == 16) {
+                Log.i(TAG, "Loaded legacy uniqueid from filesDir/uniqueid: $fromFile")
+                return fromFile
+            }
+        }
         val prefs = context.getSharedPreferences("UniqueId", Context.MODE_PRIVATE)
         val existing = prefs.getString("uniqueid", null)
-        if (!existing.isNullOrBlank()) return existing
-        val generated = "0123456789ABCDEF"
+        if (!existing.isNullOrBlank() && existing.length == 16) {
+            uidFile.writeText(existing)
+            return existing
+        }
+        val rng = java.security.SecureRandom()
+        val bytes = ByteArray(8).also { rng.nextBytes(it) }
+        val generated = bytes.joinToString("") { "%02X".format(it) }
+        uidFile.writeText(generated)
         prefs.edit().putString("uniqueid", generated).apply()
+        Log.i(TAG, "Generated new uniqueid: $generated")
         return generated
     }
 

@@ -146,7 +146,11 @@ class MoonlightComposeActivity : ComponentActivity() {
                     onDismissRequest = {},
                     title = { Text(getString(R.string.pair_pairing_title)) },
                     text = { Text(pinMsg) },
-                    confirmButton = {},
+                    confirmButton = {
+                        TextButton(onClick = { pairingDialogText.value = null }) {
+                            Text("Dismiss")
+                        }
+                    },
                 )
             }
 
