@@ -371,3 +371,90 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeGeneratePairPin(
     let pin = moonlight_transport::generate_pin();
     to_jstring(&env, &pin)
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeLoadHostsJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    store_path: JString,
+) -> jstring {
+    let Ok(path_s) = env.get_string(&store_path) else {
+        return to_jstring(&env, "[]");
+    };
+    let path = std::path::Path::new(path_s.to_str().unwrap_or_default());
+    match moonlight_transport::HostStore::load_or_default(path) {
+        Ok(store) => {
+            let json = serde_json::to_string(&store.hosts).unwrap_or_else(|_| "[]".to_string());
+            to_jstring(&env, &json)
+        }
+        Err(_) => to_jstring(&env, "[]"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeUpsertHostFromProbe(
+    mut env: JNIEnv,
+    _class: JClass,
+    store_path: JString,
+    probe_json: JString,
+) -> jint {
+    let Ok(path_s) = env.get_string(&store_path) else {
+        return -1;
+    };
+    let Ok(probe_s) = env.get_string(&probe_json) else {
+        return -1;
+    };
+    let path = std::path::Path::new(path_s.to_str().unwrap_or_default());
+    let Ok(probe) = serde_json::from_str::<moonlight_transport::HostProbeResult>(
+        probe_s.to_str().unwrap_or_default(),
+    ) else {
+        return -2;
+    };
+    let Ok(mut store) = moonlight_transport::HostStore::load_or_default(path) else {
+        return -3;
+    };
+    store.upsert_from_probe(&probe);
+    if store.save(path).is_ok() { 0 } else { -4 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeRemoveHost(
+    mut env: JNIEnv,
+    _class: JClass,
+    store_path: JString,
+    uuid: JString,
+) -> jint {
+    let Ok(path_s) = env.get_string(&store_path) else {
+        return -1;
+    };
+    let Ok(uuid_s) = env.get_string(&uuid) else {
+        return -1;
+    };
+    let path = std::path::Path::new(path_s.to_str().unwrap_or_default());
+    let Ok(mut store) = moonlight_transport::HostStore::load_or_default(path) else {
+        return -2;
+    };
+    store.remove_by_uuid(uuid_s.to_str().unwrap_or_default());
+    if store.save(path).is_ok() { 0 } else { -3 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeTestHostConnectivity(
+    mut env: JNIEnv,
+    _class: JClass,
+    host: JString,
+    http_port: jint,
+    https_port: jint,
+) -> jstring {
+    let Ok(host_s) = env.get_string(&host) else {
+        return to_jstring(&env, "");
+    };
+    let report = moonlight_transport::test_host_connectivity(
+        host_s.to_str().unwrap_or_default(),
+        u16::try_from(http_port).unwrap_or(47989),
+        u16::try_from(https_port).unwrap_or(47984),
+        std::time::Duration::from_secs(2),
+    );
+    let json = serde_json::to_string(&report).unwrap_or_default();
+    to_jstring(&env, &json)
+}

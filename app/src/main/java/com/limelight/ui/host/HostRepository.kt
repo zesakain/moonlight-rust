@@ -88,4 +88,55 @@ object HostRepository {
             String.format("%04d", java.security.SecureRandom().nextInt(10_000))
         }
     }
+
+    fun persistProbedHost(storePath: String, rawAddress: String, timeoutMs: Int = 3_000): ProbedHost? {
+        if (!RustBridge.isNativeLoaded) return null
+        val raw = RustBridge.nativeProbeHost(rawAddress.trim(), timeoutMs)
+        if (raw.isBlank()) return null
+        RustBridge.nativeUpsertHostFromProbe(storePath, raw)
+        return try {
+            val root = JSONObject(raw)
+            val info = root.getJSONObject("server_info")
+            ProbedHost(
+                host = root.getString("host"),
+                httpPort = root.optInt("http_port", 47989),
+                hostname = info.optString("hostname", root.getString("host")),
+                uniqueId = info.getString("unique_id"),
+                httpsPort = info.optInt("https_port", 47984),
+                paired = info.optBoolean("paired", false),
+                macAddress = info.optString("mac_address").ifBlank { null },
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun removePersistedHost(storePath: String, uuid: String) {
+        if (RustBridge.isNativeLoaded) {
+            RustBridge.nativeRemoveHost(storePath, uuid)
+        }
+    }
+
+    fun testHostConnectivity(host: String, httpPort: Int = 47989, httpsPort: Int = 47984): String {
+        if (!RustBridge.isNativeLoaded) {
+            return "Rust transport library not loaded."
+        }
+        val raw = RustBridge.nativeTestHostConnectivity(host, httpPort, httpsPort)
+        if (raw.isBlank()) return "Connectivity test failed for $host."
+        return try {
+            val root = JSONObject(raw)
+            val checks = root.getJSONArray("checks")
+            buildString {
+                appendLine("Host: ${root.optString("host", host)}")
+                appendLine()
+                for (i in 0 until checks.length()) {
+                    val c = checks.getJSONObject(i)
+                    val mark = if (c.optBoolean("reachable")) "OK" else "BLOCKED"
+                    appendLine("• Port ${c.optInt("port")} (${c.optString("label")}): $mark")
+                }
+            }.trimEnd()
+        } catch (e: Exception) {
+            "Connectivity test parse error: ${e.message}"
+        }
+    }
 }

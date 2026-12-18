@@ -40,8 +40,8 @@ import com.limelight.ui.controller.LiveStreamOverlayHost
 import com.limelight.ui.host.HostRepository
 import com.limelight.ui.screens.HostAppSummary
 import com.limelight.ui.screens.PairedHostSummary
-import com.limelight.utils.Dialog
 import com.limelight.utils.ServerHelper
+import java.io.File
 import java.io.StringReader
 
 class MoonlightComposeActivity : ComponentActivity() {
@@ -59,6 +59,10 @@ class MoonlightComposeActivity : ComponentActivity() {
     private val addHostInput = mutableStateOf("")
     private val addHostStatus = mutableStateOf<String?>(null)
     private val addHostBusy = mutableStateOf(false)
+    private val pairingDialogText = mutableStateOf<String?>(null)
+    private val networkTestDialogText = mutableStateOf<String?>(null)
+    private val rustHostsPath: String
+        get() = File(filesDir, "rust_hosts.json").absolutePath
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(className: ComponentName, binder: IBinder) {
@@ -113,7 +117,7 @@ class MoonlightComposeActivity : ComponentActivity() {
                 onQuitRunningApp = { hostId -> quitRunningApp(hostId) },
                 onUnpairHost = { hostId -> unpairHost(hostId) },
                 onRemoveHost = { hostId -> removeHost(hostId) },
-                onTestNetwork = { ServerHelper.doNetworkTest(this) },
+                onTestNetwork = { runRustNetworkTest() },
                 onLandscapeModeChanged = { landscape ->
                     applyOrientationAndFullscreen(landscape)
                 },
@@ -163,6 +167,28 @@ class MoonlightComposeActivity : ComponentActivity() {
                             onClick = { showAddHostDialog.value = false },
                         ) {
                             Text("Cancel")
+                        }
+                    },
+                )
+            }
+
+            pairingDialogText.value?.let { pinMsg ->
+                AlertDialog(
+                    onDismissRequest = {},
+                    title = { Text(getString(R.string.pair_pairing_title)) },
+                    text = { Text(pinMsg) },
+                    confirmButton = {},
+                )
+            }
+
+            networkTestDialogText.value?.let { report ->
+                AlertDialog(
+                    onDismissRequest = { networkTestDialogText.value = null },
+                    title = { Text("Rust Network Diagnostics") },
+                    text = { Text(report) },
+                    confirmButton = {
+                        TextButton(onClick = { networkTestDialogText.value = null }) {
+                            Text("Close")
                         }
                     },
                 )
@@ -221,7 +247,7 @@ class MoonlightComposeActivity : ComponentActivity() {
         addHostBusy.value = true
         addHostStatus.value = "Probing $rawAddress via Rust HTTP..."
         Thread {
-            val probed = HostRepository.probeHost(rawAddress, timeoutMs = 3_500)
+            val probed = HostRepository.persistProbedHost(rustHostsPath, rawAddress, timeoutMs = 3_500)
             val targetHost = probed?.host ?: rawAddress.trim().substringBefore(':')
             val targetPort = probed?.httpPort ?: rawAddress.trim().substringAfter(':', "").toIntOrNull() ?: NvHTTP.DEFAULT_HTTP_PORT
             val added = try {
@@ -333,12 +359,10 @@ class MoonlightComposeActivity : ComponentActivity() {
                     success = true
                 } else {
                     val pinStr = HostRepository.generatePairPin()
-                    Dialog.displayDialog(
-                        this,
-                        getString(R.string.pair_pairing_title),
-                        "${getString(R.string.pair_pairing_msg)} $pinStr\n\n${getString(R.string.pair_pairing_help)}",
-                        false,
-                    )
+                    runOnUiThread {
+                        pairingDialogText.value =
+                            "${getString(R.string.pair_pairing_msg)} $pinStr\n\n${getString(R.string.pair_pairing_help)}"
+                    }
                     val pm = httpConn.pairingManager
                     when (pm.pair(httpConn.getServerInfo(true), pinStr)) {
                         PairState.PIN_WRONG -> message = getString(R.string.pair_incorrect_pin)
@@ -357,7 +381,7 @@ class MoonlightComposeActivity : ComponentActivity() {
             } catch (e: Exception) {
                 message = e.message ?: getString(R.string.pair_fail)
             } finally {
-                Dialog.closeDialogs()
+                runOnUiThread { pairingDialogText.value = null }
                 startComputerUpdates()
             }
 
@@ -543,8 +567,28 @@ class MoonlightComposeActivity : ComponentActivity() {
         val binder = managerBinder ?: return
         val computer = discoveredComputers.remove(hostId) ?: return
         binder.removeComputer(computer)
+        Thread { HostRepository.removePersistedHost(rustHostsPath, hostId) }.start()
         rebuildHostSummaries()
         Toast.makeText(this, "Removed ${computer.name}", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun runRustNetworkTest() {
+        val target = selectedComputerUuid?.let { discoveredComputers[it] }
+            ?: discoveredComputers.values.firstOrNull()
+        val host = target?.activeAddress?.address
+            ?: target?.localAddress?.address
+            ?: target?.manualAddress?.address
+        if (host.isNullOrBlank()) {
+            networkTestDialogText.value = "Add or discover a Sunshine/Apollo host first to run Rust port diagnostics."
+            return
+        }
+        val httpPort = target?.activeAddress?.port ?: NvHTTP.DEFAULT_HTTP_PORT
+        val httpsPort = target?.httpsPort?.takeIf { it > 0 } ?: 47984
+        networkTestDialogText.value = "Testing TCP ports on $host via Rust..."
+        Thread {
+            val report = HostRepository.testHostConnectivity(host, httpPort, httpsPort)
+            runOnUiThread { networkTestDialogText.value = report }
+        }.start()
     }
 
     private fun applyOrientationAndFullscreen(landscape: Boolean) {

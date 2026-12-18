@@ -44,6 +44,10 @@ object RustBridge {
     external fun nativeDiscoverMdnsHosts(timeoutMs: Int): String
     external fun nativeProbeHost(address: String, timeoutMs: Int): String
     external fun nativeGeneratePairPin(): String
+    external fun nativeLoadHostsJson(storePath: String): String
+    external fun nativeUpsertHostFromProbe(storePath: String, probeJson: String): Int
+    external fun nativeRemoveHost(storePath: String, uuid: String): Int
+    external fun nativeTestHostConnectivity(host: String, httpPort: Int, httpsPort: Int): String
 
     fun parseDispatchPackets(json: String): List<DispatchPacket> {
         if (json.isBlank() || json == "[]") return emptyList()
