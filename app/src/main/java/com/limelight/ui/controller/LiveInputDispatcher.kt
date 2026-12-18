@@ -79,7 +79,7 @@ class LiveInputDispatcher(
         if (handle != 0L) {
             val json = when (event) {
                 is ControllerTouchEvent.Down ->
-                    RustBridge.nativePointerDown(handle, event.pointerId, event.normX, event.normY, 1920, 1080)
+                    RustBridge.nativePointerDownComponent(handle, event.pointerId, event.componentId, event.normX, event.normY, 1920, 1080)
                 is ControllerTouchEvent.Move ->
                     RustBridge.nativePointerMove(handle, event.pointerId, event.normX, event.normY, 1920, 1080)
                 is ControllerTouchEvent.Up ->
@@ -202,7 +202,7 @@ class LiveInputDispatcher(
         ComponentKind.KeyboardLauncher -> "keyboard_launcher"
         ComponentKind.ModifierKey -> "modifier_key"
         ComponentKind.CombinationButton -> "combination_button"
-        ComponentKind.AnalogSlider -> "analog_slider"
+        ComponentKind.AnalogSlider -> "momentary_button"
         ComponentKind.LayerSwitchButton -> "layer_switch_button"
         ComponentKind.RadialMenu -> "radial_menu"
     }

@@ -72,7 +72,36 @@ impl VirtualControllerRuntime {
         let Some(idx) = self.hit_test(x, y) else {
             return Vec::new();
         };
+        self.activate_component(pointer_id, idx, x, y)
+    }
 
+    /// Handles a touch-down event directly targeting a component already hit-tested by the UI canvas.
+    /// Prevents any aspect-ratio hit-test mismatch between Compose Canvas and Rust.
+    pub fn pointer_down_component(
+        &mut self,
+        pointer_id: i32,
+        component_id: &str,
+        x: f32,
+        y: f32,
+    ) -> Vec<DispatchEvent> {
+        let Some(idx) = self
+            .profile
+            .components
+            .iter()
+            .position(|c| c.id == component_id)
+        else {
+            return Vec::new();
+        };
+        self.activate_component(pointer_id, idx, x, y)
+    }
+
+    fn activate_component(
+        &mut self,
+        pointer_id: i32,
+        idx: usize,
+        x: f32,
+        y: f32,
+    ) -> Vec<DispatchEvent> {
         self.active_pointers.insert(
             pointer_id,
             ActivePointer {

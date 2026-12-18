@@ -48,6 +48,30 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeDestroyControlle
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativePointerDownComponent(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    pointer_id: jint,
+    component_id: JString,
+    x: jfloat,
+    y: jfloat,
+    ref_w: jshort,
+    ref_h: jshort,
+) -> jstring {
+    if handle == 0 {
+        return to_jstring(&env, "[]");
+    }
+    let Ok(id_str) = env.get_string(&component_id) else {
+        return to_jstring(&env, "[]");
+    };
+    // SAFETY: Caller guarantees `handle` is valid and used from the UI/input thread.
+    let rt = unsafe { &mut *(handle as *mut VirtualControllerRuntime) };
+    let events = rt.pointer_down_component(pointer_id, id_str.to_str().unwrap_or_default(), x, y);
+    to_jstring(&env, &events_to_json_string(&events, ref_w, ref_h))
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_rust_RustBridge_nativePointerDown(
     env: JNIEnv,
     _class: JClass,

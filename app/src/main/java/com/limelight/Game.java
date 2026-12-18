@@ -429,6 +429,9 @@ public class Game extends ComponentActivity implements SurfaceHolder.Callback,
             }
         }
 
+        String earlyOperatingMode = getIntent().getStringExtra(LiveStreamOverlayHost.EXTRA_OPERATING_MODE);
+        boolean isRemoteDesktopMode = LiveStreamOverlayHost.MODE_REMOTE_DESKTOP.equals(earlyOperatingMode);
+
         int gamepadMask = ControllerHandler.getAttachedControllerMask(this);
         if (!prefConfig.multiController) {
             // Always set gamepad 1 present for when multi-controller is
@@ -436,8 +439,8 @@ public class Game extends ComponentActivity implements SurfaceHolder.Callback,
             // of gamepads removed and replugged at runtime.
             gamepadMask = 1;
         }
-        if (prefConfig.onscreenController) {
-            // If we're using OSC, always set at least gamepad 1.
+        if (prefConfig.onscreenController || !isRemoteDesktopMode) {
+            // Always expose virtual gamepad slot 0 when Moonlight Rust virtual controller overlay is available.
             gamepadMask |= 1;
         }
 
@@ -467,7 +470,6 @@ public class Game extends ComponentActivity implements SurfaceHolder.Callback,
             }
         }
 
-        String earlyOperatingMode = getIntent().getStringExtra(LiveStreamOverlayHost.EXTRA_OPERATING_MODE);
         boolean isControllerOnlyMode = LiveStreamOverlayHost.MODE_CONTROLLER_ONLY.equals(earlyOperatingMode);
         boolean playAudioOnServer = isControllerOnlyMode || prefConfig.playHostAudio;
         com.limelight.binding.audio.AndroidAudioRenderer.clientAudioMuted = playAudioOnServer;
@@ -2476,6 +2478,18 @@ public class Game extends ComponentActivity implements SurfaceHolder.Callback,
 
                 connected = true;
                 connecting = false;
+
+                // Announce virtual gamepad slot 0 to Sunshine so games recognize our touchscreen controller immediately
+                if (!LiveStreamOverlayHost.MODE_REMOTE_DESKTOP.equals(
+                        getIntent().getStringExtra(LiveStreamOverlayHost.EXTRA_OPERATING_MODE))) {
+                    conn.sendControllerArrivalEvent(
+                            (byte) 0,
+                            (short) 1,
+                            MoonBridge.LI_CTYPE_XBOX,
+                            0x3FFFFF,
+                            MoonBridge.LI_CCAP_ANALOG_TRIGGERS
+                    );
+                }
 
                 // The activity state could have changed before our runnable was scheduled
                 if (isFinishing() || isDestroyed()) {
