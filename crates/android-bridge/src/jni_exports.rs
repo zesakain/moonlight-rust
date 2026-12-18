@@ -4,7 +4,7 @@
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
-use jni::sys::{jfloat, jint, jlong, jshort, jstring};
+use jni::sys::{jbyte, jbyteArray, jfloat, jint, jlong, jshort, jstring};
 use moonlight_controller_editor_core::EditorSession;
 use moonlight_controller_profile::{ControllerProfile, presets};
 use moonlight_virtual_controller::VirtualControllerRuntime;
@@ -457,4 +457,60 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeTestHostConnecti
     );
     let json = serde_json::to_string(&report).unwrap_or_default();
     to_jstring(&env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeRtspHandshake(
+    mut env: JNIEnv,
+    _class: JClass,
+    host: JString,
+    rtsp_port: jint,
+) -> jstring {
+    let Ok(host_s) = env.get_string(&host) else {
+        return to_jstring(&env, "");
+    };
+    let port_u16 = u16::try_from(rtsp_port).unwrap_or(moonlight_transport::DEFAULT_RTSP_PORT);
+    match moonlight_transport::perform_rtsp_handshake(
+        host_s.to_str().unwrap_or_default(),
+        port_u16,
+        std::time::Duration::from_secs(4),
+    ) {
+        Ok(session) => {
+            let json = serde_json::to_string(&session).unwrap_or_default();
+            to_jstring(&env, &json)
+        }
+        Err(_) => to_jstring(&env, ""),
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeEncodeMultiControllerPacket(
+    env: JNIEnv,
+    _class: JClass,
+    controller_number: jshort,
+    active_gamepad_mask: jshort,
+    button_flags: jint,
+    left_trigger: jbyte,
+    right_trigger: jbyte,
+    left_stick_x: jshort,
+    left_stick_y: jshort,
+    right_stick_x: jshort,
+    right_stick_y: jshort,
+) -> jbyteArray {
+    let packet = moonlight_protocol::GameStreamInputPacket::MultiController {
+        controller_number,
+        active_gamepad_mask,
+        button_flags,
+        left_trigger: left_trigger as u8,
+        right_trigger: right_trigger as u8,
+        left_stick_x,
+        left_stick_y,
+        right_stick_x,
+        right_stick_y,
+    };
+    let encoded = moonlight_protocol::wire::encode_gamestream_input(&packet);
+    env.byte_array_from_slice(&encoded)
+        .map(|arr| arr.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }

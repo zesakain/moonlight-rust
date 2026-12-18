@@ -48,6 +48,18 @@ object RustBridge {
     external fun nativeUpsertHostFromProbe(storePath: String, probeJson: String): Int
     external fun nativeRemoveHost(storePath: String, uuid: String): Int
     external fun nativeTestHostConnectivity(host: String, httpPort: Int, httpsPort: Int): String
+    external fun nativeRtspHandshake(host: String, rtspPort: Int): String
+    external fun nativeEncodeMultiControllerPacket(
+        controllerNumber: Short,
+        activeGamepadMask: Short,
+        buttonFlags: Int,
+        leftTrigger: Byte,
+        rightTrigger: Byte,
+        leftStickX: Short,
+        leftStickY: Short,
+        rightStickX: Short,
+        rightStickY: Short,
+    ): ByteArray
 
     fun parseDispatchPackets(json: String): List<DispatchPacket> {
         if (json.isBlank() || json == "[]") return emptyList()
