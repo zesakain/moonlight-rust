@@ -54,8 +54,11 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.platform.LocalContext
 import com.limelight.binding.audio.AndroidAudioRenderer
+import com.limelight.preferences.PreferenceConfiguration
 import com.limelight.preferences.StreamSettings
 import com.limelight.rust.OperatingMode
+import kotlin.math.max
+import kotlin.math.min
 import com.limelight.ui.shaders.lunarGlassSurface
 import com.limelight.ui.theme.LocalLunarPalette
 import com.limelight.ui.theme.LunarAccessibilityConfig
@@ -302,14 +305,29 @@ fun SettingsScreen(
     val palette = LocalLunarPalette.current
     val context = LocalContext.current
     val prefs = remember { PreferenceManager.getDefaultSharedPreferences(context) }
+    val dm = context.resources.displayMetrics
+    val nativeRes = "${max(dm.widthPixels, dm.heightPixels)}x${min(dm.widthPixels, dm.heightPixels)}"
     var search by remember { mutableStateOf("") }
     var audioOnServer by remember { mutableStateOf(prefs.getBoolean("checkbox_host_audio", false)) }
     var resolution by remember { mutableStateOf(prefs.getString("list_resolution", "1280x720") ?: "1280x720") }
     var fps by remember { mutableStateOf(prefs.getString("list_fps", "60") ?: "60") }
-    var bitrateKbps by remember { mutableStateOf(prefs.getInt("seekbar_bitrate_kbps", 20000).coerceIn(5000, 150000)) }
+    var bitrateKbps by remember {
+        mutableStateOf(
+            PreferenceConfiguration.readPreferences(context).bitrate.coerceIn(5000, 150000)
+        )
+    }
     var videoFormat by remember { mutableStateOf(prefs.getString("video_format", "auto") ?: "auto") }
     var enableHdr by remember { mutableStateOf(prefs.getBoolean("checkbox_enable_hdr", false)) }
     var perfOverlay by remember { mutableStateOf(prefs.getBoolean("checkbox_enable_perf_overlay", false)) }
+    var activeSummary by remember {
+        val cfg = PreferenceConfiguration.readPreferences(context)
+        mutableStateOf("${cfg.width}×${cfg.height} @ ${cfg.fps} FPS · ${cfg.bitrate / 1000} Mbps · ${cfg.videoFormat.name}")
+    }
+
+    fun refreshSummary() {
+        val cfg = PreferenceConfiguration.readPreferences(context)
+        activeSummary = "${cfg.width}×${cfg.height} @ ${cfg.fps} FPS · ${cfg.bitrate / 1000} Mbps · ${cfg.videoFormat.name}"
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -348,18 +366,20 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text("Video & Streaming Quality", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                    Text("Active: $activeSummary", style = MaterialTheme.typography.labelMedium, color = palette.lunarAccent)
 
                     Text("Resolution", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                     ) {
-                        listOf("1280x720" to "720p", "1920x1080" to "1080p", "2560x1440" to "1440p", "3840x2160" to "4K", "Native" to "Native").forEach { (value, label) ->
+                        listOf("1280x720" to "720p", "1920x1080" to "1080p", "2560x1440" to "1440p", "3840x2160" to "4K", nativeRes to "Native").forEach { (value, label) ->
                             FilterChip(
                                 selected = resolution == value,
                                 onClick = {
                                     resolution = value
-                                    prefs.edit().putString("list_resolution", value).apply()
+                                    prefs.edit().putString("list_resolution", value).commit()
+                                    refreshSummary()
                                 },
                                 label = { Text(label) },
                             )
@@ -376,7 +396,11 @@ fun SettingsScreen(
                                 selected = fps == f,
                                 onClick = {
                                     fps = f
-                                    prefs.edit().putString("list_fps", f).apply()
+                                    prefs.edit()
+                                        .putString("list_fps", f)
+                                        .putBoolean("checkbox_unlock_fps", f.toInt() > 60)
+                                        .commit()
+                                    refreshSummary()
                                 },
                                 label = { Text("$f FPS") },
                             )
@@ -387,8 +411,9 @@ fun SettingsScreen(
                     Slider(
                         value = bitrateKbps.toFloat(),
                         onValueChange = {
-                            bitrateKbps = (it.toInt() / 1000) * 1000
-                            prefs.edit().putInt("seekbar_bitrate_kbps", bitrateKbps).apply()
+                            bitrateKbps = ((it.toInt() / 1000) * 1000).coerceIn(5000, 150000)
+                            prefs.edit().putInt("seekbar_bitrate_kbps", bitrateKbps).commit()
+                            refreshSummary()
                         },
                         valueRange = 5000f..150000f,
                     )
@@ -398,12 +423,13 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                     ) {
-                        listOf("auto" to "Auto", "forceh264" to "H.264", "forceh265" to "HEVC", "forceav1" to "AV1").forEach { (value, label) ->
+                        listOf("auto" to "Auto", "neverh265" to "H.264", "forceh265" to "HEVC", "forceav1" to "AV1").forEach { (value, label) ->
                             FilterChip(
                                 selected = videoFormat == value,
                                 onClick = {
                                     videoFormat = value
-                                    prefs.edit().putString("video_format", value).apply()
+                                    prefs.edit().putString("video_format", value).commit()
+                                    refreshSummary()
                                 },
                                 label = { Text(label) },
                             )
@@ -412,11 +438,13 @@ fun SettingsScreen(
 
                     SettingToggleRow("Enable HDR", "Experimental HDR10 streaming", enableHdr) {
                         enableHdr = it
-                        prefs.edit().putBoolean("checkbox_enable_hdr", it).apply()
+                        prefs.edit().putBoolean("checkbox_enable_hdr", it).commit()
+                        refreshSummary()
                     }
                     SettingToggleRow("Performance Overlay", "Show live FPS, decode latency & packet loss", perfOverlay) {
                         perfOverlay = it
-                        prefs.edit().putBoolean("checkbox_enable_perf_overlay", it).apply()
+                        prefs.edit().putBoolean("checkbox_enable_perf_overlay", it).commit()
+                        refreshSummary()
                     }
 
                     FilterChip(
