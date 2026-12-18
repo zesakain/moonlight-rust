@@ -1,0 +1,154 @@
+name: Nightly APK Release
+
+on:
+  push:
+    branches:
+      - master
+      - develop/rust-rewrite
+  schedule:
+    # Daily nightly build at 18:00 UTC (01:00 WIB)
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  nightly-apk:
+    name: Build & Publish Nightly APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Resolve dynamic version metadata from Git
+        id: meta
+        run: |
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          FULL_SHA="$(git rev-parse HEAD)"
+          BRANCH_NAME="${GITHUB_REF_NAME:-$(git rev-parse --abbrev-ref HEAD)}"
+          BUILD_DATE="$(date -u +'%Y.%m.%d')"
+          TAG_NAME="nightly-${SHORT_SHA}"
+          APK_NAME="moonlight-rust-nightly-${SHORT_SHA}.apk"
+
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "full_sha=${FULL_SHA}" >> "$GITHUB_OUTPUT"
+          echo "branch=${BRANCH_NAME}" >> "$GITHUB_OUTPUT"
+          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+
+          echo "Resolved dynamic release: tag=${TAG_NAME}, apk=${APK_NAME}, branch=${BRANCH_NAME}"
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Accept Android SDK licenses & ensure NDK 29
+        run: |
+          set +o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865"
+
+      - name: Install Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-nightly-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nightly-cargo-
+
+      - name: Build Rust JNI library (arm64-v8a)
+        env:
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ env.ANDROID_HOME }}/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang
+        run: |
+          cargo build -p moonlight-android-bridge --target aarch64-linux-android --release
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/release/libmoonlight_android_bridge.so app/src/main/jniLibs/arm64-v8a/libmoonlight_android_bridge.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/libmoonlight_android_bridge.so
+
+      - name: Build Android APK (nonRootDebug)
+        run: ./gradlew assembleNonRootDebug --no-daemon --console=plain
+
+      - name: Package APK & SHA256 checksum
+        run: |
+          mkdir -p dist
+          SRC_APK="$(find app/build/outputs/apk/nonRoot/debug -maxdepth 1 -name '*.apk' | head -n 1)"
+          if [ -z "$SRC_APK" ] || [ ! -f "$SRC_APK" ]; then
+            echo "ERROR: Built APK not found!" >&2
+            exit 1
+          fi
+          cp "$SRC_APK" "dist/${{ steps.meta.outputs.apk_name }}"
+          (cd dist && sha256sum "${{ steps.meta.outputs.apk_name }}" > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish dynamic GitHub Nightly Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          SHORT_SHA="${{ steps.meta.outputs.short_sha }}"
+          FULL_SHA="${{ steps.meta.outputs.full_sha }}"
+          BRANCH="${{ steps.meta.outputs.branch }}"
+          BUILD_DATE="${{ steps.meta.outputs.build_date }}"
+          APK_NAME="${{ steps.meta.outputs.apk_name }}"
+
+          NOTES_FILE="dist/RELEASE_NOTES.md"
+          {
+            echo "## Moonlight Rust Nightly (\`${SHORT_SHA}\`)"
+            echo ""
+            echo "- **Commit:** \`${FULL_SHA}\`"
+            echo "- **Branch:** \`${BRANCH}\`"
+            echo "- **Build Date (UTC):** ${BUILD_DATE}"
+            echo "- **Bundled Rust Core:** \`arm64-v8a/libmoonlight_android_bridge.so\`"
+            echo ""
+            echo "### Recent Commits"
+            git log -n 10 --pretty=format:"- \`%h\` %s (%an)"
+            echo ""
+            echo ""
+            echo "### SHA-256"
+            echo '```text'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } > "$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — updating assets and notes..."
+            gh release upload "$TAG" "dist/${APK_NAME}" "dist/SHA256SUMS.txt" --clobber
+            gh release edit "$TAG" \
+              --title "Moonlight Rust Nightly (${SHORT_SHA}) - ${BUILD_DATE}" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease
+          else
+            echo "Creating new dynamic nightly release $TAG..."
+            gh release create "$TAG" \
+              "dist/${APK_NAME}" "dist/SHA256SUMS.txt" \
+              --target "$FULL_SHA" \
+              --title "Moonlight Rust Nightly (${SHORT_SHA}) - ${BUILD_DATE}" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease
+          fi
