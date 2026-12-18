@@ -25,9 +25,9 @@ import com.limelight.nvstream.http.NvApp
 import com.limelight.nvstream.http.NvHTTP
 import com.limelight.nvstream.http.PairingManager
 import com.limelight.nvstream.http.PairingManager.PairState
-import com.limelight.nvstream.wol.WakeOnLanSender
 import com.limelight.preferences.AddComputerManually
 import com.limelight.rust.OperatingMode
+import com.limelight.rust.RustBridge
 import com.limelight.ui.controller.LiveStreamOverlayHost
 import com.limelight.ui.screens.HostAppSummary
 import com.limelight.ui.screens.PairedHostSummary
@@ -280,7 +280,15 @@ class MoonlightComposeActivity : ComponentActivity() {
                     )
                     httpConn.appListRaw
                 }
-                val parsed = NvHTTP.getAppListByReader(StringReader(rawList))
+                val parsed: List<NvApp> = if (RustBridge.isNativeLoaded) {
+                    val jsonArr = org.json.JSONArray(RustBridge.nativeParseAppListXml(rawList))
+                    (0 until jsonArr.length()).map { idx ->
+                        val obj = jsonArr.getJSONObject(idx)
+                        NvApp(obj.getString("title"), obj.getInt("id"), obj.optBoolean("hdr_supported", false))
+                    }
+                } else {
+                    NvHTTP.getAppListByReader(StringReader(rawList))
+                }
                 runOnUiThread {
                     hostApps.clear()
                     hostNvApps.clear()
@@ -343,16 +351,29 @@ class MoonlightComposeActivity : ComponentActivity() {
 
     private fun sendWol(hostId: String) {
         val computer = discoveredComputers[hostId] ?: return
+        val mac = computer.macAddress
+        if (mac.isNullOrBlank()) {
+            Toast.makeText(this, "No MAC address available for ${computer.name}", Toast.LENGTH_SHORT).show()
+            return
+        }
         Thread {
-            try {
-                WakeOnLanSender.sendWolPacket(computer)
-                runOnUiThread {
-                    Toast.makeText(this, "Wake-on-LAN packet sent to ${computer.name}", Toast.LENGTH_SHORT).show()
+            val ok = if (RustBridge.isNativeLoaded) {
+                RustBridge.nativeSendWol(mac, "255.255.255.255") == 0
+            } else {
+                try {
+                    com.limelight.nvstream.wol.WakeOnLanSender.sendWolPacket(computer)
+                    true
+                } catch (_: Exception) {
+                    false
                 }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    Toast.makeText(this, "Wake-on-LAN failed: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+            runOnUiThread {
+                val msg = if (ok) {
+                    "Wake-on-LAN sent via Rust to ${computer.name}"
+                } else {
+                    "Wake-on-LAN failed for ${computer.name}"
                 }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             }
         }.start()
     }

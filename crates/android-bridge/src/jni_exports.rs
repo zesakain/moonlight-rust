@@ -297,3 +297,27 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeParseAppListXml(
         Err(_) => to_jstring(&env, "[]"),
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeFetchServerInfoHttp(
+    mut env: JNIEnv,
+    _class: JClass,
+    host: JString,
+    port: jint,
+) -> jstring {
+    let Ok(host_s) = env.get_string(&host) else {
+        return to_jstring(&env, "");
+    };
+    let port_u16 = u16::try_from(port).unwrap_or(47989);
+    match moonlight_transport::fetch_server_info_http(
+        host_s.to_str().unwrap_or_default(),
+        port_u16,
+        std::time::Duration::from_secs(3),
+    ) {
+        Ok(info) => {
+            let json = serde_json::to_string(&info).unwrap_or_default();
+            to_jstring(&env, &json)
+        }
+        Err(_) => to_jstring(&env, ""),
+    }
+}
