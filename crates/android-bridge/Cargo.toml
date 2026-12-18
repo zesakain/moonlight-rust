@@ -14,6 +14,7 @@ moonlight-controller-profile = { path = "../controller-profile" }
 moonlight-core = { path = "../core" }
 moonlight-input-engine = { path = "../input-engine" }
 moonlight-protocol = { path = "../protocol" }
+moonlight-transport = { path = "../transport" }
 moonlight-virtual-controller = { path = "../virtual-controller" }
 serde.workspace = true
 serde_json.workspace = true

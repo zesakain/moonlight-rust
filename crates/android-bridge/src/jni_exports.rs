@@ -233,3 +233,43 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeEditorRedo(
     let json = editor.export_json().unwrap_or_default();
     to_jstring(&env, &json)
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeSendWol(
+    mut env: JNIEnv,
+    _class: JClass,
+    mac: JString,
+    broadcast_ip: JString,
+) -> jint {
+    let Ok(mac_s) = env.get_string(&mac) else {
+        return -1;
+    };
+    let Ok(ip_s) = env.get_string(&broadcast_ip) else {
+        return -1;
+    };
+    match moonlight_transport::send_wol_packet(
+        mac_s.to_str().unwrap_or_default(),
+        ip_s.to_str().unwrap_or("255.255.255.255"),
+    ) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeParseAppListXml(
+    mut env: JNIEnv,
+    _class: JClass,
+    xml: JString,
+) -> jstring {
+    let Ok(xml_s) = env.get_string(&xml) else {
+        return to_jstring(&env, "[]");
+    };
+    match moonlight_protocol::nvhttp::parse_app_list(xml_s.to_str().unwrap_or_default()) {
+        Ok(apps) => {
+            let json = serde_json::to_string(&apps).unwrap_or_else(|_| "[]".to_string());
+            to_jstring(&env, &json)
+        }
+        Err(_) => to_jstring(&env, "[]"),
+    }
+}
