@@ -321,3 +321,53 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeFetchServerInfoH
         Err(_) => to_jstring(&env, ""),
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeDiscoverMdnsHosts(
+    env: JNIEnv,
+    _class: JClass,
+    timeout_ms: jint,
+) -> jstring {
+    let clamped_ms = timeout_ms.clamp(250, 5_000) as u64;
+    match moonlight_transport::discover_gamestream_hosts(std::time::Duration::from_millis(
+        clamped_ms,
+    )) {
+        Ok(hosts) => {
+            let json = serde_json::to_string(&hosts).unwrap_or_else(|_| "[]".to_string());
+            to_jstring(&env, &json)
+        }
+        Err(_) => to_jstring(&env, "[]"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeProbeHost(
+    mut env: JNIEnv,
+    _class: JClass,
+    address: JString,
+    timeout_ms: jint,
+) -> jstring {
+    let Ok(addr_s) = env.get_string(&address) else {
+        return to_jstring(&env, "");
+    };
+    let clamped_ms = timeout_ms.clamp(500, 10_000) as u64;
+    match moonlight_transport::probe_host(
+        addr_s.to_str().unwrap_or_default(),
+        std::time::Duration::from_millis(clamped_ms),
+    ) {
+        Ok(result) => {
+            let json = serde_json::to_string(&result).unwrap_or_default();
+            to_jstring(&env, &json)
+        }
+        Err(_) => to_jstring(&env, ""),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeGeneratePairPin(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let pin = moonlight_transport::generate_pin();
+    to_jstring(&env, &pin)
+}

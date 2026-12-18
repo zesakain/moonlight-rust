@@ -10,8 +10,18 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -23,12 +33,11 @@ import com.limelight.computers.ComputerManagerService
 import com.limelight.nvstream.http.ComputerDetails
 import com.limelight.nvstream.http.NvApp
 import com.limelight.nvstream.http.NvHTTP
-import com.limelight.nvstream.http.PairingManager
 import com.limelight.nvstream.http.PairingManager.PairState
-import com.limelight.preferences.AddComputerManually
 import com.limelight.rust.OperatingMode
 import com.limelight.rust.RustBridge
 import com.limelight.ui.controller.LiveStreamOverlayHost
+import com.limelight.ui.host.HostRepository
 import com.limelight.ui.screens.HostAppSummary
 import com.limelight.ui.screens.PairedHostSummary
 import com.limelight.utils.Dialog
@@ -46,6 +55,10 @@ class MoonlightComposeActivity : ComponentActivity() {
     private var selectedComputerUuid: String? = null
     private val hostApps = mutableStateListOf<HostAppSummary>()
     private val hostNvApps = linkedMapOf<String, NvApp>()
+    private val showAddHostDialog = mutableStateOf(false)
+    private val addHostInput = mutableStateOf("")
+    private val addHostStatus = mutableStateOf<String?>(null)
+    private val addHostBusy = mutableStateOf(false)
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(className: ComponentName, binder: IBinder) {
@@ -79,7 +92,10 @@ class MoonlightComposeActivity : ComponentActivity() {
                 apps = hostApps,
                 activeHostName = selectedHostName.value,
                 onAddHostManually = {
-                    startActivity(Intent(this, AddComputerManually::class.java))
+                    addHostInput.value = ""
+                    addHostStatus.value = null
+                    addHostBusy.value = false
+                    showAddHostDialog.value = true
                 },
                 onSelectHost = { summary, onReadyForLibrary ->
                     val details = discoveredComputers[summary.id]
@@ -102,6 +118,55 @@ class MoonlightComposeActivity : ComponentActivity() {
                     applyOrientationAndFullscreen(landscape)
                 },
             )
+
+            if (showAddHostDialog.value) {
+                AlertDialog(
+                    onDismissRequest = {
+                        if (!addHostBusy.value) showAddHostDialog.value = false
+                    },
+                    title = { Text("Add Host Manually (Rust)") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Enter Sunshine/Apollo IP address or hostname (optional :port, default 47989).",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            OutlinedTextField(
+                                value = addHostInput.value,
+                                onValueChange = { addHostInput.value = it },
+                                label = { Text("Host Address") },
+                                placeholder = { Text("192.168.1.10 or 100.x.x.x:47989") },
+                                singleLine = true,
+                                enabled = !addHostBusy.value,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            addHostStatus.value?.let { status ->
+                                Text(
+                                    text = status,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(
+                            enabled = !addHostBusy.value && addHostInput.value.isNotBlank(),
+                            onClick = { addHostViaRust(addHostInput.value) },
+                        ) {
+                            Text(if (addHostBusy.value) "Probing..." else "Add Host")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            enabled = !addHostBusy.value,
+                            onClick = { showAddHostDialog.value = false },
+                        ) {
+                            Text("Cancel")
+                        }
+                    },
+                )
+            }
         }
     }
 
@@ -137,6 +202,51 @@ class MoonlightComposeActivity : ComponentActivity() {
                 }
             }
         })
+        Thread {
+            val mdnsHosts = HostRepository.discoverMdnsHosts(timeoutMs = 1_200)
+            for (h in mdnsHosts) {
+                try {
+                    val details = ComputerDetails().apply {
+                        manualAddress = ComputerDetails.AddressTuple(h.address, h.port)
+                    }
+                    binder.addComputerBlocking(details)
+                } catch (_: Exception) {
+                }
+            }
+        }.start()
+    }
+
+    private fun addHostViaRust(rawAddress: String) {
+        val binder = managerBinder ?: return
+        addHostBusy.value = true
+        addHostStatus.value = "Probing $rawAddress via Rust HTTP..."
+        Thread {
+            val probed = HostRepository.probeHost(rawAddress, timeoutMs = 3_500)
+            val targetHost = probed?.host ?: rawAddress.trim().substringBefore(':')
+            val targetPort = probed?.httpPort ?: rawAddress.trim().substringAfter(':', "").toIntOrNull() ?: NvHTTP.DEFAULT_HTTP_PORT
+            val added = try {
+                val details = ComputerDetails().apply {
+                    manualAddress = ComputerDetails.AddressTuple(targetHost, targetPort)
+                }
+                binder.addComputerBlocking(details)
+            } catch (_: Exception) {
+                false
+            }
+            runOnUiThread {
+                addHostBusy.value = false
+                if (added) {
+                    val label = probed?.hostname ?: targetHost
+                    showAddHostDialog.value = false
+                    Toast.makeText(this, "Added host: $label", Toast.LENGTH_SHORT).show()
+                } else {
+                    addHostStatus.value = if (probed != null) {
+                        "Reached ${probed.hostname}, but registration failed. Check firewall/ports."
+                    } else {
+                        "Could not reach $rawAddress on port $targetPort."
+                    }
+                }
+            }
+        }.start()
     }
 
     private fun stopComputerUpdates(wait: Boolean) {
@@ -222,7 +332,7 @@ class MoonlightComposeActivity : ComponentActivity() {
                 if (httpConn.pairState == PairState.PAIRED) {
                     success = true
                 } else {
-                    val pinStr = PairingManager.generatePinString()
+                    val pinStr = HostRepository.generatePairPin()
                     Dialog.displayDialog(
                         this,
                         getString(R.string.pair_pairing_title),

@@ -41,6 +41,9 @@ object RustBridge {
     external fun nativeSendWol(mac: String, broadcastIp: String): Int
     external fun nativeParseAppListXml(xml: String): String
     external fun nativeFetchServerInfoHttp(host: String, port: Int): String
+    external fun nativeDiscoverMdnsHosts(timeoutMs: Int): String
+    external fun nativeProbeHost(address: String, timeoutMs: Int): String
+    external fun nativeGeneratePairPin(): String
 
     fun parseDispatchPackets(json: String): List<DispatchPacket> {
         if (json.isBlank() || json == "[]") return emptyList()
