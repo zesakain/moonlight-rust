@@ -1,0 +1,367 @@
+//! Moonlight Rust Companion Host Service for genuine Controller-Only Mode.
+//!
+//! Receives authenticated, ChaCha20-Poly1305 encrypted, replay-protected input frames
+//! over UDP (no video, no audio) and injects keyboard/mouse/scroll events on the host,
+//! automatically releasing all held inputs on client timeout or `ReleaseAll`.
+
+use std::collections::{BTreeSet, HashMap};
+use std::net::{SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
+use moonlight_core::MouseButton;
+use moonlight_protocol::ControllerOnlyPayload;
+use moonlight_transport::SecureChannel;
+
+const DEFAULT_BIND: &str = "0.0.0.0:48099";
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Platform-independent host input injector.
+pub trait HostInputInjector {
+    fn key_event(&mut self, vk: u16, down: bool);
+    fn mouse_move(&mut self, dx: i16, dy: i16);
+    fn mouse_button(&mut self, button: MouseButton, down: bool);
+    fn mouse_scroll(&mut self, dx: i16, dy: i16);
+}
+
+#[derive(Default)]
+struct ClientSession {
+    channel: Option<SecureChannel>,
+    last_seen: Option<Instant>,
+    held_keys: BTreeSet<u16>,
+    held_mouse: BTreeSet<MouseButton>,
+}
+
+impl ClientSession {
+    fn release_all(&mut self, injector: &mut dyn HostInputInjector) {
+        let keys: Vec<u16> = self.held_keys.iter().copied().collect();
+        self.held_keys.clear();
+        for vk in keys {
+            injector.key_event(vk, false);
+        }
+        let buttons: Vec<MouseButton> = self.held_mouse.iter().copied().collect();
+        self.held_mouse.clear();
+        for btn in buttons {
+            injector.mouse_button(btn, false);
+        }
+    }
+}
+
+/// Logging/dry-run injector used when `--dry-run` is passed or on non-Windows targets.
+struct LoggingInjector;
+
+impl HostInputInjector for LoggingInjector {
+    fn key_event(&mut self, vk: u16, down: bool) {
+        println!("[input] key vk=0x{vk:04X} down={down}");
+    }
+    fn mouse_move(&mut self, dx: i16, dy: i16) {
+        println!("[input] mouse_move dx={dx} dy={dy}");
+    }
+    fn mouse_button(&mut self, button: MouseButton, down: bool) {
+        println!("[input] mouse_button button={button:?} down={down}");
+    }
+    fn mouse_scroll(&mut self, dx: i16, dy: i16) {
+        println!("[input] mouse_scroll dx={dx} dy={dy}");
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win32_injector {
+    use super::*;
+
+    const INPUT_MOUSE: u32 = 0;
+    const INPUT_KEYBOARD: u32 = 1;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const MOUSEEVENTF_MOVE: u32 = 0x0001;
+    const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+    const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+    const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+    const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+    const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+    const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+    const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+    const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MouseInput {
+        dx: i32,
+        dy: i32,
+        mouse_data: u32,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KeybdInput {
+        w_vk: u16,
+        w_scan: u16,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    union InputUnion {
+        mi: MouseInput,
+        ki: KeybdInput,
+    }
+
+    #[repr(C)]
+    struct Input {
+        r#type: u32,
+        u: InputUnion,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
+    }
+
+    pub struct Win32Injector;
+
+    impl Win32Injector {
+        fn send(input: Input) {
+            // SAFETY: `input` is a properly initialized Win32 `INPUT` struct.
+            unsafe {
+                SendInput(
+                    1,
+                    &input as *const Input,
+                    std::mem::size_of::<Input>() as i32,
+                );
+            }
+        }
+    }
+
+    impl HostInputInjector for Win32Injector {
+        fn key_event(&mut self, vk: u16, down: bool) {
+            Self::send(Input {
+                r#type: INPUT_KEYBOARD,
+                u: InputUnion {
+                    ki: KeybdInput {
+                        w_vk: vk,
+                        w_scan: 0,
+                        dw_flags: if down { 0 } else { KEYEVENTF_KEYUP },
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            });
+        }
+
+        fn mouse_move(&mut self, dx: i16, dy: i16) {
+            Self::send(Input {
+                r#type: INPUT_MOUSE,
+                u: InputUnion {
+                    mi: MouseInput {
+                        dx: dx as i32,
+                        dy: dy as i32,
+                        mouse_data: 0,
+                        dw_flags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            });
+        }
+
+        fn mouse_button(&mut self, button: MouseButton, down: bool) {
+            let flags = match (button, down) {
+                (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
+                (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
+                (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+                (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
+                (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+                (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+                _ => return,
+            };
+            Self::send(Input {
+                r#type: INPUT_MOUSE,
+                u: InputUnion {
+                    mi: MouseInput {
+                        dx: 0,
+                        dy: 0,
+                        mouse_data: 0,
+                        dw_flags: flags,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            });
+        }
+
+        fn mouse_scroll(&mut self, dx: i16, dy: i16) {
+            if dy != 0 {
+                Self::send(Input {
+                    r#type: INPUT_MOUSE,
+                    u: InputUnion {
+                        mi: MouseInput {
+                            dx: 0,
+                            dy: 0,
+                            mouse_data: dy as i32 as u32,
+                            dw_flags: MOUSEEVENTF_WHEEL,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                });
+            }
+            if dx != 0 {
+                Self::send(Input {
+                    r#type: INPUT_MOUSE,
+                    u: InputUnion {
+                        mi: MouseInput {
+                            dx: 0,
+                            dy: 0,
+                            mouse_data: dx as i32 as u32,
+                            dw_flags: MOUSEEVENTF_HWHEEL,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                });
+            }
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut secret: Option<String> = None;
+    let mut bind_addr = DEFAULT_BIND.to_string();
+    let mut dry_run = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--secret" if i + 1 < args.len() => {
+                secret = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--bind" if i + 1 < args.len() => {
+                bind_addr = args[i + 1].clone();
+                i += 2;
+            }
+            "--dry-run" => {
+                dry_run = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let Some(secret) = secret.filter(|s| s.len() >= 8) else {
+        eprintln!("Refusing to start unauthenticated host service.");
+        eprintln!(
+            "Usage: moonlight-controller-host --secret <min-8-char-secret> [--bind 0.0.0.0:48099] [--dry-run]"
+        );
+        std::process::exit(2);
+    };
+
+    let socket = UdpSocket::bind(&bind_addr).expect("bind UDP socket");
+    socket
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .expect("set read timeout");
+
+    let mut injector: Box<dyn HostInputInjector> = {
+        #[cfg(target_os = "windows")]
+        if !dry_run {
+            Box::new(win32_injector::Win32Injector)
+        } else {
+            Box::new(LoggingInjector)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = dry_run;
+            Box::new(LoggingInjector)
+        }
+    };
+
+    println!(
+        "Moonlight Rust Controller-Only Host listening on {bind_addr} (ChaCha20-Poly1305 authenticated, no video/audio)"
+    );
+
+    let mut sessions: HashMap<SocketAddr, ClientSession> = HashMap::new();
+    let mut buf = [0u8; 4096];
+
+    loop {
+        match socket.recv_from(&mut buf) {
+            Ok((len, peer)) if len >= 20 => {
+                let session_id = u64::from_be_bytes(buf[4..12].try_into().unwrap());
+                let entry = sessions.entry(peer).or_default();
+                let needs_new_chan = entry
+                    .channel
+                    .as_ref()
+                    .map(|c| c.session_id() != session_id)
+                    .unwrap_or(true);
+                if needs_new_chan {
+                    entry.release_all(injector.as_mut());
+                    entry.channel = Some(SecureChannel::new(&secret, session_id));
+                }
+
+                if let Some(chan) = entry.channel.as_mut() {
+                    match chan.open(&buf[..len]) {
+                        Ok(env) => {
+                            entry.last_seen = Some(Instant::now());
+                            apply_payload(entry, env.payload, injector.as_mut());
+                        }
+                        Err(err) => {
+                            eprintln!("[security] rejected packet from {peer}: {err}");
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => eprintln!("[udp] recv error: {e}"),
+        }
+
+        // Release all held inputs for any timed-out client so keys never stick
+        let now = Instant::now();
+        sessions.retain(|peer, sess| {
+            if let Some(seen) = sess.last_seen
+                && now.duration_since(seen) > CLIENT_TIMEOUT
+            {
+                println!("[session] client {peer} timed out; releasing all held inputs");
+                sess.release_all(injector.as_mut());
+                return false;
+            }
+            true
+        });
+    }
+}
+
+fn apply_payload(
+    session: &mut ClientSession,
+    payload: ControllerOnlyPayload,
+    injector: &mut dyn HostInputInjector,
+) {
+    match payload {
+        ControllerOnlyPayload::Heartbeat => {}
+        ControllerOnlyPayload::ReleaseAll => session.release_all(injector),
+        ControllerOnlyPayload::Key { vk, down, .. } => {
+            if down {
+                session.held_keys.insert(vk);
+            } else {
+                session.held_keys.remove(&vk);
+            }
+            injector.key_event(vk, down);
+        }
+        ControllerOnlyPayload::MouseButton { button, down } => {
+            if down {
+                session.held_mouse.insert(button);
+            } else {
+                session.held_mouse.remove(&button);
+            }
+            injector.mouse_button(button, down);
+        }
+        ControllerOnlyPayload::MouseMove { dx, dy } => injector.mouse_move(dx, dy),
+        ControllerOnlyPayload::Scroll { dx, dy } => injector.mouse_scroll(dx, dy),
+        ControllerOnlyPayload::Gamepad { .. } => {
+            // Virtual Xbox/ViGEm gamepad injection hooks here when ViGEmBus driver is present.
+        }
+    }
+}

@@ -1,0 +1,299 @@
+//! Android JNI exports for `com.limelight.rust.RustBridge`.
+//!
+//! All `unsafe` raw pointer conversions are isolated here with null/zero handle checks.
+
+use jni::JNIEnv;
+use jni::objects::{JClass, JString};
+use jni::sys::{jfloat, jint, jlong, jshort, jstring};
+use moonlight_controller_editor_core::EditorSession;
+use moonlight_controller_profile::{ControllerProfile, presets};
+use moonlight_virtual_controller::VirtualControllerRuntime;
+
+use crate::events_to_json_string;
+
+fn to_jstring(env: &JNIEnv, s: &str) -> jstring {
+    env.new_string(s)
+        .map(|js| js.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeCreateController(
+    mut env: JNIEnv,
+    _class: JClass,
+    profile_json: JString,
+    width: jfloat,
+    height: jfloat,
+) -> jlong {
+    let Ok(json) = env.get_string(&profile_json) else {
+        return 0;
+    };
+    let Ok(profile) = ControllerProfile::from_json_str(json.to_str().unwrap_or_default()) else {
+        return 0;
+    };
+    let rt = Box::new(VirtualControllerRuntime::new(profile, width, height));
+    Box::into_raw(rt) as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeDestroyController(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    if handle != 0 {
+        // SAFETY: `handle` was allocated via `Box::into_raw` in `nativeCreateController`.
+        drop(unsafe { Box::from_raw(handle as *mut VirtualControllerRuntime) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativePointerDownComponent(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    pointer_id: jint,
+    component_id: JString,
+    x: jfloat,
+    y: jfloat,
+    ref_w: jshort,
+    ref_h: jshort,
+) -> jstring {
+    if handle == 0 {
+        return to_jstring(&env, "[]");
+    }
+    let Ok(id_str) = env.get_string(&component_id) else {
+        return to_jstring(&env, "[]");
+    };
+    // SAFETY: Caller guarantees `handle` is valid and used from the UI/input thread.
+    let rt = unsafe { &mut *(handle as *mut VirtualControllerRuntime) };
+    let events = rt.pointer_down_component(pointer_id, id_str.to_str().unwrap_or_default(), x, y);
+    to_jstring(&env, &events_to_json_string(&events, ref_w, ref_h))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativePointerDown(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    pointer_id: jint,
+    x: jfloat,
+    y: jfloat,
+    ref_w: jshort,
+    ref_h: jshort,
+) -> jstring {
+    if handle == 0 {
+        return to_jstring(&env, "[]");
+    }
+    // SAFETY: Caller guarantees `handle` is valid and used from the UI/input thread.
+    let rt = unsafe { &mut *(handle as *mut VirtualControllerRuntime) };
+    let events = rt.pointer_down(pointer_id, x, y);
+    to_jstring(&env, &events_to_json_string(&events, ref_w, ref_h))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativePointerMove(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    pointer_id: jint,
+    x: jfloat,
+    y: jfloat,
+    ref_w: jshort,
+    ref_h: jshort,
+) -> jstring {
+    if handle == 0 {
+        return to_jstring(&env, "[]");
+    }
+    // SAFETY: Caller guarantees `handle` is valid.
+    let rt = unsafe { &mut *(handle as *mut VirtualControllerRuntime) };
+    let events = rt.pointer_move(pointer_id, x, y);
+    to_jstring(&env, &events_to_json_string(&events, ref_w, ref_h))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativePointerUp(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    pointer_id: jint,
+    x: jfloat,
+    y: jfloat,
+    ref_w: jshort,
+    ref_h: jshort,
+) -> jstring {
+    if handle == 0 {
+        return to_jstring(&env, "[]");
+    }
+    // SAFETY: Caller guarantees `handle` is valid.
+    let rt = unsafe { &mut *(handle as *mut VirtualControllerRuntime) };
+    let events = rt.pointer_up(pointer_id, x, y);
+    to_jstring(&env, &events_to_json_string(&events, ref_w, ref_h))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeReleaseAll(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    ref_w: jshort,
+    ref_h: jshort,
+) -> jstring {
+    if handle == 0 {
+        return to_jstring(&env, "[]");
+    }
+    // SAFETY: Caller guarantees `handle` is valid.
+    let rt = unsafe { &mut *(handle as *mut VirtualControllerRuntime) };
+    let events = rt.release_all();
+    to_jstring(&env, &events_to_json_string(&events, ref_w, ref_h))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativePresetProfileJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    preset_id: JString,
+) -> jstring {
+    let Ok(id) = env.get_string(&preset_id) else {
+        return to_jstring(&env, "");
+    };
+    let profile = match id.to_str().unwrap_or_default() {
+        "xbox" => presets::xbox_standard(),
+        "switch" => presets::nintendo_switch_layout(),
+        "mmorpg" => presets::mmorpg_sample(),
+        "remote_desktop" => presets::remote_desktop_default(),
+        _ => return to_jstring(&env, ""),
+    };
+    let json = profile.to_json_pretty().unwrap_or_default();
+    to_jstring(&env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeCreateEditor(
+    mut env: JNIEnv,
+    _class: JClass,
+    profile_json: JString,
+) -> jlong {
+    let Ok(json) = env.get_string(&profile_json) else {
+        return 0;
+    };
+    let Ok(profile) = ControllerProfile::from_json_str(json.to_str().unwrap_or_default()) else {
+        return 0;
+    };
+    Box::into_raw(Box::new(EditorSession::new(profile))) as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeDestroyEditor(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    if handle != 0 {
+        // SAFETY: `handle` was allocated via `Box::into_raw` in `nativeCreateEditor`.
+        drop(unsafe { Box::from_raw(handle as *mut EditorSession) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeEditorMove(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    component_id: JString,
+    x: jfloat,
+    y: jfloat,
+) -> jstring {
+    if handle == 0 {
+        return to_jstring(&env, "");
+    }
+    let Ok(id) = env.get_string(&component_id) else {
+        return to_jstring(&env, "");
+    };
+    // SAFETY: Caller guarantees `handle` is valid.
+    let editor = unsafe { &mut *(handle as *mut EditorSession) };
+    if editor
+        .move_component(id.to_str().unwrap_or_default(), x, y)
+        .is_err()
+    {
+        return to_jstring(&env, "");
+    }
+    let json = editor.export_json().unwrap_or_default();
+    to_jstring(&env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeEditorUndo(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    if handle == 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: Caller guarantees `handle` is valid.
+    let editor = unsafe { &mut *(handle as *mut EditorSession) };
+    if !editor.undo() {
+        return std::ptr::null_mut();
+    }
+    let json = editor.export_json().unwrap_or_default();
+    to_jstring(&env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeEditorRedo(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    if handle == 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: Caller guarantees `handle` is valid.
+    let editor = unsafe { &mut *(handle as *mut EditorSession) };
+    if !editor.redo() {
+        return std::ptr::null_mut();
+    }
+    let json = editor.export_json().unwrap_or_default();
+    to_jstring(&env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeSendWol(
+    mut env: JNIEnv,
+    _class: JClass,
+    mac: JString,
+    broadcast_ip: JString,
+) -> jint {
+    let Ok(mac_s) = env.get_string(&mac) else {
+        return -1;
+    };
+    let Ok(ip_s) = env.get_string(&broadcast_ip) else {
+        return -1;
+    };
+    match moonlight_transport::send_wol_packet(
+        mac_s.to_str().unwrap_or_default(),
+        ip_s.to_str().unwrap_or("255.255.255.255"),
+    ) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeParseAppListXml(
+    mut env: JNIEnv,
+    _class: JClass,
+    xml: JString,
+) -> jstring {
+    let Ok(xml_s) = env.get_string(&xml) else {
+        return to_jstring(&env, "[]");
+    };
+    match moonlight_protocol::nvhttp::parse_app_list(xml_s.to_str().unwrap_or_default()) {
+        Ok(apps) => {
+            let json = serde_json::to_string(&apps).unwrap_or_else(|_| "[]".to_string());
+            to_jstring(&env, &json)
+        }
+        Err(_) => to_jstring(&env, "[]"),
+    }
+}

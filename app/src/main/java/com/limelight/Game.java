@@ -31,6 +31,9 @@ import com.limelight.preferences.GlPreferences;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.GameGestures;
 import com.limelight.ui.StreamView;
+import com.limelight.ui.controller.LiveInputDispatcher;
+import com.limelight.ui.controller.LiveStreamOverlayHost;
+import androidx.activity.ComponentActivity;
 import com.limelight.utils.Dialog;
 import com.limelight.utils.ServerHelper;
 import com.limelight.utils.ShortcutHelper;
@@ -89,7 +92,7 @@ import java.security.cert.X509Certificate;
 import java.util.Locale;
 
 
-public class Game extends Activity implements SurfaceHolder.Callback,
+public class Game extends ComponentActivity implements SurfaceHolder.Callback,
         OnGenericMotionListener, OnTouchListener, NvConnectionListener, EvdevListener,
         OnSystemUiVisibilityChangeListener, GameGestures, StreamView.InputCallbacks,
         PerfOverlayListener, UsbDriverService.UsbDriverStateListener, View.OnKeyListener {
@@ -113,6 +116,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private ControllerHandler controllerHandler;
     private KeyboardTranslator keyboardTranslator;
     private VirtualController virtualController;
+    private LiveInputDispatcher liveInputDispatcher;
 
     private PreferenceConfiguration prefConfig;
     private SharedPreferences tombstonePrefs;
@@ -425,6 +429,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             }
         }
 
+        String earlyOperatingMode = getIntent().getStringExtra(LiveStreamOverlayHost.EXTRA_OPERATING_MODE);
+        boolean isRemoteDesktopMode = LiveStreamOverlayHost.MODE_REMOTE_DESKTOP.equals(earlyOperatingMode);
+
         int gamepadMask = ControllerHandler.getAttachedControllerMask(this);
         if (!prefConfig.multiController) {
             // Always set gamepad 1 present for when multi-controller is
@@ -432,8 +439,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // of gamepads removed and replugged at runtime.
             gamepadMask = 1;
         }
-        if (prefConfig.onscreenController) {
-            // If we're using OSC, always set at least gamepad 1.
+        if (prefConfig.onscreenController || !isRemoteDesktopMode) {
+            // Always expose virtual gamepad slot 0 when Moonlight Rust virtual controller overlay is available.
             gamepadMask |= 1;
         }
 
@@ -463,6 +470,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             }
         }
 
+        boolean isControllerOnlyMode = LiveStreamOverlayHost.MODE_CONTROLLER_ONLY.equals(earlyOperatingMode);
+        boolean playAudioOnServer = isControllerOnlyMode || prefConfig.playHostAudio;
+        com.limelight.binding.audio.AndroidAudioRenderer.clientAudioMuted = playAudioOnServer;
+
         StreamConfiguration config = new StreamConfiguration.Builder()
                 .setResolution(prefConfig.width, prefConfig.height)
                 .setLaunchRefreshRate(prefConfig.fps)
@@ -470,7 +481,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 .setApp(app)
                 .setBitrate(prefConfig.bitrate)
                 .setEnableSops(prefConfig.enableSops)
-                .enableLocalAudioPlayback(prefConfig.playHostAudio)
+                .enableLocalAudioPlayback(playAudioOnServer)
                 .setMaxPacketSize(1392)
                 .setRemoteConfiguration(StreamConfiguration.STREAM_CFG_AUTO) // NvConnection will perform LAN and VPN detection
                 .setSupportedVideoFormats(supportedVideoFormats)
@@ -513,6 +524,21 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             virtualController.refreshLayout();
             virtualController.show();
         }
+
+        // Mount Moonlight Rust Compose + Custom Canvas overlay (synced across Stream, Controller-Only, and Remote Desktop)
+        String operatingMode = getIntent().getStringExtra(LiveStreamOverlayHost.EXTRA_OPERATING_MODE);
+        if (LiveStreamOverlayHost.MODE_CONTROLLER_ONLY.equals(operatingMode)) {
+            streamView.setAlpha(0f);
+            ((FrameLayout) streamView.getParent()).setBackgroundColor(0xFF0C0E13);
+        }
+        liveInputDispatcher = LiveStreamOverlayHost.attach(
+                this,
+                (FrameLayout) streamView.getParent(),
+                operatingMode,
+                () -> conn,
+                this::toggleKeyboard,
+                this::finish
+        );
 
         if (prefConfig.usbDriver) {
             // Start the USB driver
@@ -1087,6 +1113,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     protected void onPause() {
+        if (liveInputDispatcher != null) {
+            liveInputDispatcher.releaseAll();
+        }
         if (isFinishing()) {
             // Stop any further input device notifications before we lose focus (and pointer capture)
             if (controllerHandler != null) {
@@ -2335,6 +2364,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
                 // Stop processing controller input
+                if (liveInputDispatcher != null) {
+                    liveInputDispatcher.releaseAll();
+                }
                 controllerHandler.stop();
 
                 // Ungrab input
@@ -2446,6 +2478,18 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
                 connected = true;
                 connecting = false;
+
+                // Announce virtual gamepad slot 0 to Sunshine so games recognize our touchscreen controller immediately
+                if (!LiveStreamOverlayHost.MODE_REMOTE_DESKTOP.equals(
+                        getIntent().getStringExtra(LiveStreamOverlayHost.EXTRA_OPERATING_MODE))) {
+                    conn.sendControllerArrivalEvent(
+                            (byte) 0,
+                            (short) 1,
+                            MoonBridge.LI_CTYPE_XBOX,
+                            0x3FFFFF,
+                            MoonBridge.LI_CCAP_ANALOG_TRIGGERS
+                    );
+                }
 
                 // The activity state could have changed before our runnable was scheduled
                 if (isFinishing() || isDestroyed()) {
