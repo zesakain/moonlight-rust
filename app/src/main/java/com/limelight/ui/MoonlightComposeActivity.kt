@@ -347,11 +347,11 @@ class MoonlightComposeActivity : ComponentActivity() {
             try {
                 WakeOnLanSender.sendWolPacket(computer)
                 runOnUiThread {
-                    Toast.makeText(this, getString(R.string.wol_sent_msg), Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Wake-on-LAN packet sent to ${computer.name}", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    Toast.makeText(this, "${getString(R.string.wol_fail_msg)}: ${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Wake-on-LAN failed: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }.start()
