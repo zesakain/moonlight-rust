@@ -1,5 +1,9 @@
-//! Protocol definitions for GameStream/Sunshine input packets and the
-//! Controller-Only input-only session protocol.
+//! Protocol definitions for GameStream/Sunshine input packets, NvHTTP XML,
+//! RTSP/1.0 handshake, binary input wire encoding, and the Controller-Only protocol.
+
+pub mod nvhttp;
+pub mod rtsp;
+pub mod wire;
 
 use moonlight_core::{KeyCode, ModifierFlags, MouseButton};
 use moonlight_input_engine::{DispatchEvent, GamepadState};

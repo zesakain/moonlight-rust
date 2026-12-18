@@ -7,8 +7,11 @@ members = [
     "crates/virtual-controller",
     "crates/controller-editor-core",
     "crates/protocol",
+    "crates/transport",
+    "crates/streaming",
     "crates/session",
     "crates/android-bridge",
+    "host/moonlight-controller-host",
 ]
 
 [workspace.package]
@@ -21,3 +24,5 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 bitflags = { version = "2.8", features = ["serde"] }
+chacha20poly1305 = "0.10"
+sha2 = "0.10"
