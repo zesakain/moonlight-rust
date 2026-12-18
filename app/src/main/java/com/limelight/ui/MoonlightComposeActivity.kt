@@ -22,7 +22,6 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import com.limelight.Game
 import com.limelight.R
 import com.limelight.rust.OperatingMode
 import com.limelight.rust.RustBridge
@@ -320,7 +319,7 @@ class MoonlightComposeActivity : ComponentActivity() {
         val uuid = selectedHostUuid ?: return
         val host = hostManager.getHost(uuid) ?: return
         val app = appEntries[appSummary.id] ?: return
-        val intent = Intent(this, Game::class.java).apply {
+        val intent = Intent(this, StreamingActivity::class.java).apply {
             putExtra("Host", host.address)
             putExtra("Port", host.httpPort)
             putExtra("HttpsPort", host.httpsPort)

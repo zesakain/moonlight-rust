@@ -52,7 +52,7 @@ class AudioTrackSink(
     }
 
     fun writePcm(samples: ShortArray) {
-        if (muted) return
+        if (muted || AudioMuteState.clientAudioMuted) return
         track?.write(samples, 0, samples.size, AudioTrack.WRITE_NON_BLOCKING)
     }
 

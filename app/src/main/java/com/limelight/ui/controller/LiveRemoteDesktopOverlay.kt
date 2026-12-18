@@ -45,10 +45,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import android.preference.PreferenceManager
 import androidx.compose.ui.platform.LocalContext
-import com.limelight.binding.audio.AndroidAudioRenderer
-import com.limelight.nvstream.NvConnection
-import com.limelight.nvstream.input.KeyboardPacket
-import com.limelight.nvstream.input.MouseButtonPacket
+import com.limelight.platform.AudioMuteState
+import com.limelight.platform.InputProtocolConstants
+import com.limelight.platform.StreamInputSink
 import com.limelight.ui.shaders.lunarGlassSurface
 import com.limelight.ui.theme.LocalLunarPalette
 import com.limelight.ui.theme.LunarAppearance
@@ -68,7 +67,7 @@ import kotlin.math.roundToInt
  */
 @Composable
 fun LiveRemoteDesktopOverlay(
-    connProvider: () -> NvConnection?,
+    connProvider: () -> StreamInputSink?,
     onToggleKeyboard: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
@@ -91,43 +90,43 @@ fun LiveRemoteDesktopOverlay(
 
     fun currentMods(): Byte {
         var m = 0
-        if (shiftHeld) m = m or KeyboardPacket.MODIFIER_SHIFT.toInt()
-        if (ctrlHeld) m = m or KeyboardPacket.MODIFIER_CTRL.toInt()
-        if (altHeld) m = m or KeyboardPacket.MODIFIER_ALT.toInt()
-        if (winHeld) m = m or KeyboardPacket.MODIFIER_META.toInt()
+        if (shiftHeld) m = m or InputProtocolConstants.MODIFIER_SHIFT.toInt()
+        if (ctrlHeld) m = m or InputProtocolConstants.MODIFIER_CTRL.toInt()
+        if (altHeld) m = m or InputProtocolConstants.MODIFIER_ALT.toInt()
+        if (winHeld) m = m or InputProtocolConstants.MODIFIER_META.toInt()
         return m.toByte()
     }
 
     fun releaseAllDesktopInputs() {
         val c = connProvider()
         if (ctrlHeld) {
-            c?.sendKeyboardInput((0x8000 or 0xA2).toShort(), KeyboardPacket.KEY_UP, 0, 0)
+            c?.sendKeyboardInput((0x8000 or 0xA2).toShort(), InputProtocolConstants.KEY_UP, 0, 0)
             ctrlHeld = false
         }
         if (shiftHeld) {
-            c?.sendKeyboardInput((0x8000 or 0xA0).toShort(), KeyboardPacket.KEY_UP, 0, 0)
+            c?.sendKeyboardInput((0x8000 or 0xA0).toShort(), InputProtocolConstants.KEY_UP, 0, 0)
             shiftHeld = false
         }
         if (altHeld) {
-            c?.sendKeyboardInput((0x8000 or 0xA4).toShort(), KeyboardPacket.KEY_UP, 0, 0)
+            c?.sendKeyboardInput((0x8000 or 0xA4).toShort(), InputProtocolConstants.KEY_UP, 0, 0)
             altHeld = false
         }
         if (winHeld) {
-            c?.sendKeyboardInput((0x8000 or 0x5B).toShort(), KeyboardPacket.KEY_UP, 0, 0)
+            c?.sendKeyboardInput((0x8000 or 0x5B).toShort(), InputProtocolConstants.KEY_UP, 0, 0)
             winHeld = false
         }
-        c?.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT)
-        c?.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT)
-        c?.sendMouseButtonUp(MouseButtonPacket.BUTTON_MIDDLE)
+        c?.sendMouseButtonUp(InputProtocolConstants.MOUSE_LEFT)
+        c?.sendMouseButtonUp(InputProtocolConstants.MOUSE_RIGHT)
+        c?.sendMouseButtonUp(InputProtocolConstants.MOUSE_MIDDLE)
     }
 
     fun sendShortcut(vararg vks: Int) {
         val c = connProvider() ?: return
         for (vk in vks) {
-            c.sendKeyboardInput((0x8000 or vk).toShort(), KeyboardPacket.KEY_DOWN, currentMods(), 0)
+            c.sendKeyboardInput((0x8000 or vk).toShort(), InputProtocolConstants.KEY_DOWN, currentMods(), 0)
         }
         for (vk in vks.reversed()) {
-            c.sendKeyboardInput((0x8000 or vk).toShort(), KeyboardPacket.KEY_UP, currentMods(), 0)
+            c.sendKeyboardInput((0x8000 or vk).toShort(), InputProtocolConstants.KEY_UP, currentMods(), 0)
         }
     }
 
@@ -149,19 +148,19 @@ fun LiveRemoteDesktopOverlay(
                         .pointerInput(sensitivity) {
                             detectTapGestures(
                                 onTap = {
-                                    connProvider()?.sendMouseButtonDown(MouseButtonPacket.BUTTON_LEFT)
-                                    connProvider()?.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT)
+                                    connProvider()?.sendMouseButtonDown(InputProtocolConstants.MOUSE_LEFT)
+                                    connProvider()?.sendMouseButtonUp(InputProtocolConstants.MOUSE_LEFT)
                                 },
                                 onDoubleTap = {
                                     val c = connProvider() ?: return@detectTapGestures
-                                    c.sendMouseButtonDown(MouseButtonPacket.BUTTON_LEFT)
-                                    c.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT)
-                                    c.sendMouseButtonDown(MouseButtonPacket.BUTTON_LEFT)
-                                    c.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT)
+                                    c.sendMouseButtonDown(InputProtocolConstants.MOUSE_LEFT)
+                                    c.sendMouseButtonUp(InputProtocolConstants.MOUSE_LEFT)
+                                    c.sendMouseButtonDown(InputProtocolConstants.MOUSE_LEFT)
+                                    c.sendMouseButtonUp(InputProtocolConstants.MOUSE_LEFT)
                                 },
                                 onLongPress = {
-                                    connProvider()?.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT)
-                                    connProvider()?.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT)
+                                    connProvider()?.sendMouseButtonDown(InputProtocolConstants.MOUSE_RIGHT)
+                                    connProvider()?.sendMouseButtonUp(InputProtocolConstants.MOUSE_RIGHT)
                                 },
                             )
                         }
@@ -289,7 +288,7 @@ fun LiveRemoteDesktopOverlay(
                                 ctrlHeld = !ctrlHeld
                                 connProvider()?.sendKeyboardInput(
                                     (0x8000 or 0xA2).toShort(),
-                                    if (ctrlHeld) KeyboardPacket.KEY_DOWN else KeyboardPacket.KEY_UP,
+                                    if (ctrlHeld) InputProtocolConstants.KEY_DOWN else InputProtocolConstants.KEY_UP,
                                     currentMods(),
                                     0,
                                 )
@@ -302,7 +301,7 @@ fun LiveRemoteDesktopOverlay(
                                 shiftHeld = !shiftHeld
                                 connProvider()?.sendKeyboardInput(
                                     (0x8000 or 0xA0).toShort(),
-                                    if (shiftHeld) KeyboardPacket.KEY_DOWN else KeyboardPacket.KEY_UP,
+                                    if (shiftHeld) InputProtocolConstants.KEY_DOWN else InputProtocolConstants.KEY_UP,
                                     currentMods(),
                                     0,
                                 )
@@ -315,7 +314,7 @@ fun LiveRemoteDesktopOverlay(
                                 altHeld = !altHeld
                                 connProvider()?.sendKeyboardInput(
                                     (0x8000 or 0xA4).toShort(),
-                                    if (altHeld) KeyboardPacket.KEY_DOWN else KeyboardPacket.KEY_UP,
+                                    if (altHeld) InputProtocolConstants.KEY_DOWN else InputProtocolConstants.KEY_UP,
                                     currentMods(),
                                     0,
                                 )
@@ -328,7 +327,7 @@ fun LiveRemoteDesktopOverlay(
                                 winHeld = !winHeld
                                 connProvider()?.sendKeyboardInput(
                                     (0x8000 or 0x5B).toShort(),
-                                    if (winHeld) KeyboardPacket.KEY_DOWN else KeyboardPacket.KEY_UP,
+                                    if (winHeld) InputProtocolConstants.KEY_DOWN else InputProtocolConstants.KEY_UP,
                                     currentMods(),
                                     0,
                                 )
@@ -350,9 +349,9 @@ fun LiveRemoteDesktopOverlay(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         listOf(
-                            "Left" to MouseButtonPacket.BUTTON_LEFT,
-                            "Middle" to MouseButtonPacket.BUTTON_MIDDLE,
-                            "Right" to MouseButtonPacket.BUTTON_RIGHT,
+                            "Left" to InputProtocolConstants.MOUSE_LEFT,
+                            "Middle" to InputProtocolConstants.MOUSE_MIDDLE,
+                            "Right" to InputProtocolConstants.MOUSE_RIGHT,
                         ).forEach { (label, btn) ->
                             Box(
                                 modifier = Modifier
@@ -411,7 +410,7 @@ fun LiveRemoteDesktopOverlay(
                             selected = !audioOnServer,
                             onClick = {
                                 audioOnServer = false
-                                AndroidAudioRenderer.clientAudioMuted = false
+                                AudioMuteState.clientAudioMuted = false
                                 PreferenceManager.getDefaultSharedPreferences(context)
                                     .edit().putBoolean("checkbox_host_audio", false).apply()
                             },
@@ -421,7 +420,7 @@ fun LiveRemoteDesktopOverlay(
                             selected = audioOnServer,
                             onClick = {
                                 audioOnServer = true
-                                AndroidAudioRenderer.clientAudioMuted = true
+                                AudioMuteState.clientAudioMuted = true
                                 PreferenceManager.getDefaultSharedPreferences(context)
                                     .edit().putBoolean("checkbox_host_audio", true).apply()
                             },

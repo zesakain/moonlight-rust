@@ -1,0 +1,454 @@
+package com.limelight.ui
+
+import android.content.pm.ActivityInfo
+import android.media.MediaFormat
+import android.os.Bundle
+import android.util.Log
+import android.view.KeyEvent
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
+import android.widget.FrameLayout
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.limelight.nvstream.NvConnectionListener
+import com.limelight.nvstream.av.audio.AudioRenderer
+import com.limelight.nvstream.av.video.VideoDecoderRenderer
+import com.limelight.nvstream.jni.MoonBridge
+import com.limelight.platform.AudioMuteState
+import com.limelight.platform.AudioTrackSink
+import com.limelight.platform.InputProtocolConstants
+import com.limelight.platform.MediaCodecVideoSink
+import com.limelight.platform.NativeMoonBridgeInputSink
+import com.limelight.platform.SettingsRepository
+import com.limelight.ui.controller.LiveInputDispatcher
+import com.limelight.ui.controller.LiveStreamOverlayHost
+import com.limelight.ui.host.HostRepository
+import com.limelight.ui.host.NvHttpClient
+import java.io.File
+import java.nio.ByteBuffer
+import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Pure-Kotlin live streaming Activity replacing legacy Java `Game.java`.
+ *
+ * Orchestrates:
+ * - Rust mTLS `/launch` & `/resume` (with `NvHttpClient` fallback for existing identity)
+ * - Native `MoonBridge` connection & RTP callbacks
+ * - Thin Kotlin `MediaCodecVideoSink` (hardware video) & `AudioTrackSink` (low-latency audio)
+ * - Rust-backed `LiveStreamOverlayHost` (Xbox, Nintendo Switch, Custom, Remote Desktop, Controller-Only)
+ */
+class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
+    private lateinit var rootContainer: FrameLayout
+    private lateinit var surfaceView: SurfaceView
+    private var inputDispatcher: LiveInputDispatcher? = null
+
+    private var videoSink: MediaCodecVideoSink? = null
+    private var audioSink: AudioTrackSink? = null
+    private val streamStarted = AtomicBoolean(false)
+    private val streamStopped = AtomicBoolean(false)
+    @Volatile
+    private var connected = false
+
+    private var hostAddress: String = ""
+    private var httpPort: Int = 47989
+    private var httpsPort: Int = 47984
+    private var appId: Int = 0
+    private var appName: String = "Desktop"
+    private var operatingMode: String = LiveStreamOverlayHost.MODE_GAME_STREAMING
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        applyImmersiveFullscreen()
+
+        hostAddress = intent.getStringExtra("Host") ?: ""
+        httpPort = intent.getIntExtra("Port", 47989)
+        httpsPort = intent.getIntExtra("HttpsPort", 47984)
+        appId = intent.getIntExtra("AppId", 0)
+        appName = intent.getStringExtra("AppName") ?: "Desktop"
+        operatingMode = intent.getStringExtra(LiveStreamOverlayHost.EXTRA_OPERATING_MODE)
+            ?: LiveStreamOverlayHost.MODE_GAME_STREAMING
+
+        if (hostAddress.isBlank()) {
+            Toast.makeText(this, "Missing host address", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+
+        rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+        }
+        surfaceView = SurfaceView(this).apply {
+            holder.addCallback(this@StreamingActivity)
+        }
+        rootContainer.addView(
+            surfaceView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        setContentView(rootContainer)
+
+        inputDispatcher = LiveStreamOverlayHost.attachSink(
+            activity = this,
+            rootContainer = rootContainer,
+            operatingMode = operatingMode,
+            sinkSupplier = { if (connected) NativeMoonBridgeInputSink else null },
+            onToggleKeyboard = { toggleSoftwareKeyboard() },
+            onDisconnect = {
+                stopStream()
+                finish()
+            },
+        )
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        if (streamStarted.compareAndSet(false, true)) {
+            startStreamAsync(holder.surface)
+        }
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        // Surface dimensions managed by SurfaceView
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        stopStream()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        inputDispatcher?.releaseAll()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        stopStream()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (connected && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
+            val vk = mapAndroidKeyToWindowsVk(event.keyCode)
+            if (vk != 0) {
+                val action = if (event.action == KeyEvent.ACTION_DOWN) {
+                    InputProtocolConstants.KEY_DOWN
+                } else {
+                    InputProtocolConstants.KEY_UP
+                }
+                NativeMoonBridgeInputSink.sendKeyboardInput((0x8000 or vk).toShort(), action, 0, 0)
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun startStreamAsync(surface: Surface) {
+        val settings = SettingsRepository(this).readStreamConfig()
+        AudioMuteState.clientAudioMuted = settings.playAudioOnHost
+
+        Thread {
+            try {
+                val rng = SecureRandom()
+                val riAesKey = ByteArray(16).also { rng.nextBytes(it) }
+                val riAesIv = ByteArray(16).also { rng.nextBytes(it) }
+                val riKeyHex = riAesKey.joinToString("") { "%02x".format(it) }
+                val riKeyId = ByteBuffer.wrap(riAesIv, 0, 4).int
+
+                val identityDir = File(filesDir, "rust_identity").absolutePath
+                var rtspUrl = HostRepository.launchAppMtls(
+                    identityDir = identityDir,
+                    host = hostAddress,
+                    httpsPort = httpsPort,
+                    appId = appId,
+                    width = settings.width,
+                    height = settings.height,
+                    fps = settings.fps,
+                    riKeyHex = riKeyHex,
+                    riKeyId = riKeyId,
+                    localAudio = settings.playAudioOnHost,
+                    resume = false,
+                )
+
+                if (rtspUrl.isNullOrBlank()) {
+                    val identity = com.limelight.ui.host.ClientIdentity(this).apply { ensureLoaded() }
+                    val uniqueId = intent.getStringExtra("UniqueId") ?: "0123456789ABCDEF"
+                    val httpClient = NvHttpClient(
+                        address = hostAddress,
+                        httpPort = httpPort,
+                        httpsPort = httpsPort,
+                        uniqueId = uniqueId,
+                        identity = identity,
+                    )
+                    val launchXml = httpClient.launchOrResumeApp(
+                        action = "launch",
+                        appId = appId,
+                        width = settings.width,
+                        height = settings.height,
+                        fps = settings.fps,
+                        riKeyHex = riKeyHex,
+                        riKeyId = riKeyId,
+                        playAudioOnHost = settings.playAudioOnHost,
+                        gamepadMask = if (operatingMode == LiveStreamOverlayHost.MODE_REMOTE_DESKTOP) 0 else 1,
+                    )
+                    rtspUrl = NvHttpClient.extractTag(launchXml, "sessionUrl0")
+                        ?: "rtsp://$hostAddress:48010"
+                }
+
+                val videoRenderer = createVideoRenderer(surface)
+                val audioRenderer = createAudioRenderer()
+                val listener = createConnectionListener()
+
+                MoonBridge.setupBridge(videoRenderer, audioRenderer, listener)
+
+                val videoFormats = when (settings.videoCodec) {
+                    "neverh265" -> MoonBridge.VIDEO_FORMAT_H264
+                    "forceh265" -> MoonBridge.VIDEO_FORMAT_H265
+                    "forceav1" -> MoonBridge.VIDEO_FORMAT_AV1_MAIN8
+                    else -> MoonBridge.VIDEO_FORMAT_H264 or MoonBridge.VIDEO_FORMAT_H265
+                }
+
+                val err = MoonBridge.startConnection(
+                    hostAddress,
+                    "7.1.431.-1",
+                    "3.20.3.63",
+                    rtspUrl,
+                    0,
+                    settings.width,
+                    settings.height,
+                    settings.fps,
+                    settings.bitrateKbps,
+                    1024,
+                    0,
+                    MoonBridge.AUDIO_CONFIGURATION_STEREO.toInt(),
+                    videoFormats,
+                    settings.fps * 100,
+                    riAesKey,
+                    riAesIv,
+                    0,
+                    MoonBridge.COLORSPACE_REC_709,
+                    MoonBridge.COLOR_RANGE_LIMITED,
+                )
+                if (err != 0 && !streamStopped.get()) {
+                    runOnUiThread {
+                        Toast.makeText(this, "Stream connection failed (err=$err)", Toast.LENGTH_LONG).show()
+                        finish()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "StreamingActivity start failed", e)
+                runOnUiThread {
+                    Toast.makeText(this, "Stream error: ${e.message}", Toast.LENGTH_LONG).show()
+                    finish()
+                }
+            }
+        }.start()
+    }
+
+    private fun createVideoRenderer(surface: Surface): VideoDecoderRenderer {
+        return object : VideoDecoderRenderer() {
+            override fun setup(format: Int, width: Int, height: Int, redrawRate: Int): Int {
+                val mime = when {
+                    (format and MoonBridge.VIDEO_FORMAT_MASK_H265) != 0 -> MediaFormat.MIMETYPE_VIDEO_HEVC
+                    (format and MoonBridge.VIDEO_FORMAT_MASK_AV1) != 0 -> MediaFormat.MIMETYPE_VIDEO_AV1
+                    else -> MediaFormat.MIMETYPE_VIDEO_AVC
+                }
+                return try {
+                    videoSink = MediaCodecVideoSink(mime, width, height, surface).also { it.start() }
+                    0
+                } catch (e: Exception) {
+                    Log.e(TAG, "MediaCodecVideoSink setup failed", e)
+                    -1
+                }
+            }
+
+            override fun start() {}
+
+            override fun stop() {
+                videoSink?.stop()
+                videoSink = null
+            }
+
+            override fun submitDecodeUnit(
+                decodeUnitData: ByteArray,
+                decodeUnitLength: Int,
+                decodeUnitType: Int,
+                frameNumber: Int,
+                frameType: Int,
+                frameHostProcessingLatency: Char,
+                receiveTimeUs: Long,
+                enqueueTimeUs: Long,
+            ): Int {
+                val isKey = frameType == MoonBridge.FRAME_TYPE_IDR
+                val slice = if (decodeUnitLength == decodeUnitData.size) {
+                    decodeUnitData
+                } else {
+                    decodeUnitData.copyOf(decodeUnitLength)
+                }
+                videoSink?.submitAccessUnit(slice, receiveTimeUs, isKey)
+                return MoonBridge.DR_OK
+            }
+
+            override fun cleanup() {
+                videoSink?.stop()
+                videoSink = null
+            }
+
+            override fun getCapabilities(): Int = 0
+            override fun setHdrMode(enabled: Boolean, hdrMetadata: ByteArray?) {}
+        }
+    }
+
+    private fun createAudioRenderer(): AudioRenderer {
+        return object : AudioRenderer {
+            override fun setup(
+                audioConfiguration: MoonBridge.AudioConfiguration,
+                sampleRate: Int,
+                samplesPerFrame: Int,
+            ): Int {
+                return try {
+                    audioSink = AudioTrackSink(sampleRate, audioConfiguration.channelCount).also { it.start() }
+                    0
+                } catch (e: Exception) {
+                    Log.e(TAG, "AudioTrackSink setup failed", e)
+                    -1
+                }
+            }
+
+            override fun start() {}
+
+            override fun stop() {
+                audioSink?.stop()
+                audioSink = null
+            }
+
+            override fun playDecodedAudio(audioData: ShortArray) {
+                audioSink?.writePcm(audioData)
+            }
+
+            override fun cleanup() {
+                audioSink?.stop()
+                audioSink = null
+            }
+        }
+    }
+
+    private fun createConnectionListener(): NvConnectionListener {
+        return object : NvConnectionListener {
+            override fun stageStarting(stage: String) {
+                Log.i(TAG, "Stage starting: $stage")
+            }
+
+            override fun stageComplete(stage: String) {
+                Log.i(TAG, "Stage complete: $stage")
+            }
+
+            override fun stageFailed(stage: String, portFlags: Int, errorCode: Int) {
+                Log.e(TAG, "Stage failed: $stage (err=$errorCode)")
+                runOnUiThread {
+                    Toast.makeText(this@StreamingActivity, "Failed at $stage (code $errorCode)", Toast.LENGTH_LONG).show()
+                }
+            }
+
+            override fun connectionStarted() {
+                connected = true
+                if (operatingMode != LiveStreamOverlayHost.MODE_REMOTE_DESKTOP) {
+                    MoonBridge.sendControllerArrivalEvent(
+                        0.toByte(),
+                        1.toShort(),
+                        MoonBridge.LI_CTYPE_XBOX,
+                        0x3FFFFF,
+                        MoonBridge.LI_CCAP_ANALOG_TRIGGERS,
+                    )
+                }
+                Log.i(TAG, "StreamingActivity connected ($appName @ $hostAddress)")
+            }
+
+            override fun connectionTerminated(errorCode: Int) {
+                connected = false
+                runOnUiThread {
+                    if (!isFinishing) {
+                        Toast.makeText(this@StreamingActivity, "Stream ended (code $errorCode)", Toast.LENGTH_SHORT).show()
+                        finish()
+                    }
+                }
+            }
+
+            override fun connectionStatusUpdate(connectionStatus: Int) {}
+            override fun displayMessage(message: String) {
+                runOnUiThread { Toast.makeText(this@StreamingActivity, message, Toast.LENGTH_SHORT).show() }
+            }
+            override fun displayTransientMessage(message: String) {
+                runOnUiThread { Toast.makeText(this@StreamingActivity, message, Toast.LENGTH_SHORT).show() }
+            }
+            override fun rumble(controllerNumber: Short, lowFreqMotor: Short, highFreqMotor: Short) {}
+            override fun rumbleTriggers(controllerNumber: Short, leftTrigger: Short, rightTrigger: Short) {}
+            override fun setHdrMode(enabled: Boolean, hdrMetadata: ByteArray?) {}
+            override fun setMotionEventState(controllerNumber: Short, motionType: Byte, reportRateHz: Short) {}
+            override fun setControllerLED(controllerNumber: Short, r: Byte, g: Byte, b: Byte) {}
+        }
+    }
+
+    private fun stopStream() {
+        if (!streamStopped.compareAndSet(false, true)) return
+        connected = false
+        inputDispatcher?.releaseAll()
+        inputDispatcher?.destroy()
+        Thread {
+            try {
+                MoonBridge.stopConnection()
+                MoonBridge.cleanupBridge()
+            } catch (_: Exception) {
+            }
+            videoSink?.stop()
+            videoSink = null
+            audioSink?.stop()
+            audioSink = null
+        }.start()
+    }
+
+    private fun toggleSoftwareKeyboard() {
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+        imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
+    }
+
+    private fun applyImmersiveFullscreen() {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
+    private fun mapAndroidKeyToWindowsVk(keyCode: Int): Int {
+        return when (keyCode) {
+            in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 0x41 + (keyCode - KeyEvent.KEYCODE_A)
+            in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> 0x30 + (keyCode - KeyEvent.KEYCODE_0)
+            KeyEvent.KEYCODE_ENTER -> 0x0D
+            KeyEvent.KEYCODE_DEL -> 0x08
+            KeyEvent.KEYCODE_SPACE -> 0x20
+            KeyEvent.KEYCODE_ESCAPE -> 0x1B
+            KeyEvent.KEYCODE_TAB -> 0x09
+            KeyEvent.KEYCODE_SHIFT_LEFT -> 0xA0
+            KeyEvent.KEYCODE_CTRL_LEFT -> 0xA2
+            KeyEvent.KEYCODE_ALT_LEFT -> 0xA4
+            KeyEvent.KEYCODE_DPAD_UP -> 0x26
+            KeyEvent.KEYCODE_DPAD_DOWN -> 0x28
+            KeyEvent.KEYCODE_DPAD_LEFT -> 0x25
+            KeyEvent.KEYCODE_DPAD_RIGHT -> 0x27
+            else -> 0
+        }
+    }
+
+    companion object {
+        private const val TAG = "MoonlightRust"
+    }
+}

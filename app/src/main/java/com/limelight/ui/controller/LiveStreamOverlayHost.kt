@@ -6,10 +6,12 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import com.limelight.nvstream.NvConnection
+import com.limelight.platform.NativeMoonBridgeInputSink
+import com.limelight.platform.StreamInputSink
 
 /**
- * Java-friendly bridge to mount either [LiveStreamControllerOverlay] (for GameStreaming & ControllerOnly)
- * or [LiveRemoteDesktopOverlay] (for RemoteDesktop) inside `Game.java`.
+ * Mounts either [LiveStreamControllerOverlay] (for GameStreaming & ControllerOnly)
+ * or [LiveRemoteDesktopOverlay] (for RemoteDesktop) inside [com.limelight.ui.StreamingActivity].
  */
 object LiveStreamOverlayHost {
     const val EXTRA_OPERATING_MODE = "MoonlightRustOperatingMode"
@@ -17,18 +19,17 @@ object LiveStreamOverlayHost {
     const val MODE_REMOTE_DESKTOP = "remote_desktop"
     const val MODE_CONTROLLER_ONLY = "controller_only"
 
-    @JvmStatic
-    fun attach(
+    fun attachSink(
         activity: ComponentActivity,
         rootContainer: FrameLayout,
         operatingMode: String?,
-        connSupplier: () -> NvConnection?,
-        onToggleKeyboard: Runnable,
-        onDisconnect: Runnable,
+        sinkSupplier: () -> StreamInputSink?,
+        onToggleKeyboard: () -> Unit,
+        onDisconnect: () -> Unit,
     ): LiveInputDispatcher {
         val dispatcher = LiveInputDispatcher(
-            connProvider = connSupplier,
-            onInvokeKeyboard = { onToggleKeyboard.run() },
+            connProvider = sinkSupplier,
+            onInvokeKeyboard = onToggleKeyboard,
         )
         val isRemoteDesktop = operatingMode == MODE_REMOTE_DESKTOP
         val composeView = ComposeView(activity).apply {
@@ -36,15 +37,15 @@ object LiveStreamOverlayHost {
             setContent {
                 if (isRemoteDesktop) {
                     LiveRemoteDesktopOverlay(
-                        connProvider = connSupplier,
-                        onToggleKeyboard = { onToggleKeyboard.run() },
-                        onDisconnect = { onDisconnect.run() },
+                        connProvider = sinkSupplier,
+                        onToggleKeyboard = onToggleKeyboard,
+                        onDisconnect = onDisconnect,
                     )
                 } else {
                     LiveStreamControllerOverlay(
                         dispatcher = dispatcher,
-                        onToggleKeyboard = { onToggleKeyboard.run() },
-                        onDisconnect = { onDisconnect.run() },
+                        onToggleKeyboard = onToggleKeyboard,
+                        onDisconnect = onDisconnect,
                     )
                 }
             }
@@ -57,5 +58,24 @@ object LiveStreamOverlayHost {
             ),
         )
         return dispatcher
+    }
+
+    @JvmStatic
+    fun attach(
+        activity: ComponentActivity,
+        rootContainer: FrameLayout,
+        operatingMode: String?,
+        connSupplier: () -> NvConnection?,
+        onToggleKeyboard: Runnable,
+        onDisconnect: Runnable,
+    ): LiveInputDispatcher {
+        return attachSink(
+            activity = activity,
+            rootContainer = rootContainer,
+            operatingMode = operatingMode,
+            sinkSupplier = { if (connSupplier() != null) NativeMoonBridgeInputSink else null },
+            onToggleKeyboard = { onToggleKeyboard.run() },
+            onDisconnect = { onDisconnect.run() },
+        )
     }
 }

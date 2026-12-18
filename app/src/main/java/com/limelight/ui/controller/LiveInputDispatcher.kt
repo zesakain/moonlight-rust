@@ -1,10 +1,8 @@
 package com.limelight.ui.controller
 
 import android.util.Log
-import com.limelight.nvstream.NvConnection
-import com.limelight.nvstream.input.ControllerPacket
-import com.limelight.nvstream.input.KeyboardPacket
-import com.limelight.nvstream.input.MouseButtonPacket
+import com.limelight.platform.InputProtocolConstants
+import com.limelight.platform.StreamInputSink
 import com.limelight.rust.ComponentKind
 import com.limelight.rust.ComponentShape
 import com.limelight.rust.ControllerProfileSpec
@@ -23,7 +21,7 @@ import kotlin.math.roundToInt
  * Falls back to the Kotlin dispatcher only if the native library is unavailable for the host ABI.
  */
 class LiveInputDispatcher(
-    private val connProvider: () -> NvConnection?,
+    private val connProvider: () -> StreamInputSink?,
     private val onInvokeKeyboard: () -> Unit,
 ) {
     private var rustHandle: Long = 0L
@@ -130,7 +128,7 @@ class LiveInputDispatcher(
                 is DispatchPacket.MousePosition ->
                     conn?.sendMousePosition(pkt.x, pkt.y, pkt.refWidth, pkt.refHeight)
                 is DispatchPacket.MouseButton -> {
-                    if (pkt.action == MouseButtonPacket.PRESS_EVENT) {
+                    if (pkt.action == InputProtocolConstants.MOUSE_PRESS) {
                         conn?.sendMouseButtonDown(pkt.button)
                     } else {
                         conn?.sendMouseButtonUp(pkt.button)
@@ -379,7 +377,7 @@ class LiveInputDispatcher(
         val allKeys = keyRefCounts.keys.toList()
         keyRefCounts.clear()
         heldKeysBySource.clear()
-        for (vk in allKeys) conn?.sendKeyboardInput((0x8000 or vk).toShort(), KeyboardPacket.KEY_UP, 0, 0)
+        for (vk in allKeys) conn?.sendKeyboardInput((0x8000 or vk).toShort(), InputProtocolConstants.KEY_UP, 0, 0)
         val allMouse = mouseRefCounts.keys.toList()
         mouseRefCounts.clear()
         heldMouseBySource.clear()
@@ -415,7 +413,7 @@ class LiveInputDispatcher(
         if (set.add(vk)) {
             val c = (keyRefCounts[vk] ?: 0) + 1
             keyRefCounts[vk] = c
-            if (c == 1) connProvider()?.sendKeyboardInput((0x8000 or vk).toShort(), KeyboardPacket.KEY_DOWN, 0, 0)
+            if (c == 1) connProvider()?.sendKeyboardInput((0x8000 or vk).toShort(), InputProtocolConstants.KEY_DOWN, 0, 0)
         }
     }
 
@@ -423,7 +421,7 @@ class LiveInputDispatcher(
         val next = ((keyRefCounts[vk] ?: return) - 1).coerceAtLeast(0)
         if (next == 0) {
             keyRefCounts.remove(vk)
-            connProvider()?.sendKeyboardInput((0x8000 or vk).toShort(), KeyboardPacket.KEY_UP, 0, 0)
+            connProvider()?.sendKeyboardInput((0x8000 or vk).toShort(), InputProtocolConstants.KEY_UP, 0, 0)
         } else keyRefCounts[vk] = next
     }
 
@@ -460,25 +458,25 @@ class LiveInputDispatcher(
     }
 
     private fun gamepadFlagFor(id: String): Int? = when (id) {
-        "btn_a" -> ControllerPacket.A_FLAG
-        "btn_b" -> ControllerPacket.B_FLAG
-        "btn_x" -> ControllerPacket.X_FLAG
-        "btn_y" -> ControllerPacket.Y_FLAG
-        "lb" -> ControllerPacket.LB_FLAG
-        "rb" -> ControllerPacket.RB_FLAG
-        "view" -> ControllerPacket.BACK_FLAG
-        "menu" -> ControllerPacket.PLAY_FLAG
-        "dpad_up" -> ControllerPacket.UP_FLAG
-        "dpad_down" -> ControllerPacket.DOWN_FLAG
-        "dpad_left" -> ControllerPacket.LEFT_FLAG
-        "dpad_right" -> ControllerPacket.RIGHT_FLAG
+        "btn_a" -> InputProtocolConstants.A_FLAG
+        "btn_b" -> InputProtocolConstants.B_FLAG
+        "btn_x" -> InputProtocolConstants.X_FLAG
+        "btn_y" -> InputProtocolConstants.Y_FLAG
+        "lb" -> InputProtocolConstants.LB_FLAG
+        "rb" -> InputProtocolConstants.RB_FLAG
+        "view" -> InputProtocolConstants.BACK_FLAG
+        "menu" -> InputProtocolConstants.PLAY_FLAG
+        "dpad_up" -> InputProtocolConstants.UP_FLAG
+        "dpad_down" -> InputProtocolConstants.DOWN_FLAG
+        "dpad_left" -> InputProtocolConstants.LEFT_FLAG
+        "dpad_right" -> InputProtocolConstants.RIGHT_FLAG
         else -> null
     }
 
     private fun mouseButtonFor(comp: VirtualComponentSpec): Byte? = when {
-        comp.id == "lmb" || comp.label.equals("LMB", ignoreCase = true) -> MouseButtonPacket.BUTTON_LEFT
-        comp.id == "rmb" || comp.id == "cam_hold" || comp.label.equals("RMB", ignoreCase = true) -> MouseButtonPacket.BUTTON_RIGHT
-        comp.id == "mmb" || comp.label.equals("MMB", ignoreCase = true) -> MouseButtonPacket.BUTTON_MIDDLE
+        comp.id == "lmb" || comp.label.equals("LMB", ignoreCase = true) -> InputProtocolConstants.MOUSE_LEFT
+        comp.id == "rmb" || comp.id == "cam_hold" || comp.label.equals("RMB", ignoreCase = true) -> InputProtocolConstants.MOUSE_RIGHT
+        comp.id == "mmb" || comp.label.equals("MMB", ignoreCase = true) -> InputProtocolConstants.MOUSE_MIDDLE
         else -> null
     }
 

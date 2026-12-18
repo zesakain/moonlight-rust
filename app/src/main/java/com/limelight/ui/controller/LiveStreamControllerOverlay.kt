@@ -2,7 +2,7 @@ package com.limelight.ui.controller
 
 import android.content.Context
 import android.preference.PreferenceManager
-import com.limelight.binding.audio.AndroidAudioRenderer
+import com.limelight.platform.AudioMuteState
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -529,7 +529,7 @@ fun LiveStreamControllerOverlay(
                             selected = !audioOnServer,
                             onClick = {
                                 audioOnServer = false
-                                AndroidAudioRenderer.clientAudioMuted = false
+                                AudioMuteState.clientAudioMuted = false
                                 PreferenceManager.getDefaultSharedPreferences(context)
                                     .edit().putBoolean("checkbox_host_audio", false).apply()
                             },
@@ -539,7 +539,7 @@ fun LiveStreamControllerOverlay(
                             selected = audioOnServer,
                             onClick = {
                                 audioOnServer = true
-                                AndroidAudioRenderer.clientAudioMuted = true
+                                AudioMuteState.clientAudioMuted = true
                                 PreferenceManager.getDefaultSharedPreferences(context)
                                     .edit().putBoolean("checkbox_host_audio", true).apply()
                             },

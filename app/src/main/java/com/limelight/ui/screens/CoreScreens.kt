@@ -56,9 +56,8 @@ import android.preference.PreferenceManager
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.platform.LocalContext
-import com.limelight.binding.audio.AndroidAudioRenderer
-import com.limelight.preferences.PreferenceConfiguration
-import com.limelight.preferences.StreamSettings
+import com.limelight.platform.AudioMuteState
+import com.limelight.platform.SettingsRepository
 import com.limelight.rust.OperatingMode
 import kotlin.math.max
 import kotlin.math.min
@@ -424,22 +423,23 @@ fun SettingsScreen(
     var audioOnServer by remember { mutableStateOf(prefs.getBoolean("checkbox_host_audio", false)) }
     var resolution by remember { mutableStateOf(prefs.getString("list_resolution", "1280x720") ?: "1280x720") }
     var fps by remember { mutableStateOf(prefs.getString("list_fps", "60") ?: "60") }
+    val settingsRepo = remember(context) { SettingsRepository(context) }
     var bitrateKbps by remember {
         mutableStateOf(
-            PreferenceConfiguration.readPreferences(context).bitrate.coerceIn(5000, 150000)
+            settingsRepo.readStreamConfig().bitrateKbps.coerceIn(5000, 150000)
         )
     }
     var videoFormat by remember { mutableStateOf(prefs.getString("video_format", "auto") ?: "auto") }
     var enableHdr by remember { mutableStateOf(prefs.getBoolean("checkbox_enable_hdr", false)) }
     var perfOverlay by remember { mutableStateOf(prefs.getBoolean("checkbox_enable_perf_overlay", false)) }
     var activeSummary by remember {
-        val cfg = PreferenceConfiguration.readPreferences(context)
-        mutableStateOf("${cfg.width}×${cfg.height} @ ${cfg.fps} FPS · ${cfg.bitrate / 1000} Mbps · ${cfg.videoFormat.name}")
+        val cfg = settingsRepo.readStreamConfig()
+        mutableStateOf("${cfg.width}×${cfg.height} @ ${cfg.fps} FPS · ${cfg.bitrateKbps / 1000} Mbps · ${cfg.videoCodec.uppercase()}")
     }
 
     fun refreshSummary() {
-        val cfg = PreferenceConfiguration.readPreferences(context)
-        activeSummary = "${cfg.width}×${cfg.height} @ ${cfg.fps} FPS · ${cfg.bitrate / 1000} Mbps · ${cfg.videoFormat.name}"
+        val cfg = settingsRepo.readStreamConfig()
+        activeSummary = "${cfg.width}×${cfg.height} @ ${cfg.fps} FPS · ${cfg.bitrateKbps / 1000} Mbps · ${cfg.videoCodec.uppercase()}"
     }
 
     LazyColumn(
@@ -564,9 +564,9 @@ fun SettingsScreen(
                         FilterChip(
                             selected = true,
                             onClick = {
-                                context.startActivity(Intent(context, StreamSettings::class.java))
+                                refreshSummary()
                             },
-                            label = { Text("All Classic Settings") },
+                            label = { Text("Refresh Config") },
                         )
                         FilterChip(
                             selected = false,
@@ -599,7 +599,7 @@ fun SettingsScreen(
                             selected = !audioOnServer,
                             onClick = {
                                 audioOnServer = false
-                                AndroidAudioRenderer.clientAudioMuted = false
+                                AudioMuteState.clientAudioMuted = false
                                 PreferenceManager.getDefaultSharedPreferences(context)
                                     .edit().putBoolean("checkbox_host_audio", false).apply()
                             },
@@ -609,7 +609,7 @@ fun SettingsScreen(
                             selected = audioOnServer,
                             onClick = {
                                 audioOnServer = true
-                                AndroidAudioRenderer.clientAudioMuted = true
+                                AudioMuteState.clientAudioMuted = true
                                 PreferenceManager.getDefaultSharedPreferences(context)
                                     .edit().putBoolean("checkbox_host_audio", true).apply()
                             },
