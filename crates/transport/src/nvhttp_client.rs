@@ -58,6 +58,53 @@ pub fn probe_host(address: &str, timeout: Duration) -> Result<HostProbeResult, N
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortCheckResult {
+    pub port: u16,
+    pub label: String,
+    pub reachable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostConnectivityReport {
+    pub host: String,
+    pub checks: Vec<PortCheckResult>,
+}
+
+/// Tests TCP reachability of Sunshine/GameStream ports (HTTP, HTTPS, RTSP) directly in Rust.
+pub fn test_host_connectivity(
+    host: &str,
+    http_port: u16,
+    https_port: u16,
+    timeout: Duration,
+) -> HostConnectivityReport {
+    let targets = [
+        (http_port, "HTTP (/serverinfo)"),
+        (https_port, "HTTPS (mTLS Control)"),
+        (48010u16, "RTSP (Stream Handshake)"),
+    ];
+    let checks = targets
+        .into_iter()
+        .map(|(port, label)| {
+            let reachable = format!("{host}:{port}")
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut it| it.next())
+                .map(|addr| TcpStream::connect_timeout(&addr, timeout).is_ok())
+                .unwrap_or(false);
+            PortCheckResult {
+                port,
+                label: label.to_string(),
+                reachable,
+            }
+        })
+        .collect();
+    HostConnectivityReport {
+        host: host.to_string(),
+        checks,
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum NvHttpClientError {
     #[error("network I/O error: {0}")]
