@@ -36,6 +36,11 @@ fun MoonlightRootApp(
     onSelectHost: (PairedHostSummary, onReadyForLibrary: () -> Unit) -> Unit,
     onLaunchApp: (HostAppSummary) -> Unit,
     onLaunchModeSession: (OperatingMode) -> Unit,
+    onWakeHost: (String) -> Unit,
+    onQuitRunningApp: (String) -> Unit,
+    onUnpairHost: (String) -> Unit,
+    onRemoveHost: (String) -> Unit,
+    onTestNetwork: () -> Unit,
     onLandscapeModeChanged: (Boolean) -> Unit,
 ) {
     val navController = rememberNavController()
@@ -73,15 +78,22 @@ fun MoonlightRootApp(
                     onLaunchMode = { mode ->
                         onLaunchModeSession(mode)
                     },
+                    onWakeHost = onWakeHost,
+                    onQuitRunningApp = onQuitRunningApp,
+                    onUnpairHost = onUnpairHost,
+                    onRemoveHost = onRemoveHost,
+                    onTestNetwork = onTestNetwork,
                     onOpenStudio = { navController.navigate("studio") },
                     onOpenSettings = { navController.navigate("settings") },
                 )
             }
             composable("library") {
+                val activeHostId = hosts.firstOrNull { it.name == activeHostName }?.id
                 HostLibraryScreen(
                     hostName = activeHostName,
                     apps = apps,
                     onLaunchApp = onLaunchApp,
+                    onQuitRunningApp = { if (activeHostId != null) onQuitRunningApp(activeHostId) },
                     onBack = { navController.popBackStack() },
                 )
             }
@@ -135,6 +147,7 @@ fun MoonlightRootApp(
                     onAppearanceChange = { appearance = it },
                     accessibility = accessibility,
                     onAccessibilityChange = { accessibility = it },
+                    onTestNetwork = onTestNetwork,
                     onBack = { navController.popBackStack() },
                 )
             }

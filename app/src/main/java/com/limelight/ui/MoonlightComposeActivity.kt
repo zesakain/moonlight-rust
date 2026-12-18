@@ -25,6 +25,7 @@ import com.limelight.nvstream.http.NvApp
 import com.limelight.nvstream.http.NvHTTP
 import com.limelight.nvstream.http.PairingManager
 import com.limelight.nvstream.http.PairingManager.PairState
+import com.limelight.nvstream.wol.WakeOnLanSender
 import com.limelight.preferences.AddComputerManually
 import com.limelight.rust.OperatingMode
 import com.limelight.ui.controller.LiveStreamOverlayHost
@@ -92,6 +93,11 @@ class MoonlightComposeActivity : ComponentActivity() {
                 onLaunchModeSession = { mode ->
                     launchModeOnPairedHost(mode)
                 },
+                onWakeHost = { hostId -> sendWol(hostId) },
+                onQuitRunningApp = { hostId -> quitRunningApp(hostId) },
+                onUnpairHost = { hostId -> unpairHost(hostId) },
+                onRemoveHost = { hostId -> removeHost(hostId) },
+                onTestNetwork = { ServerHelper.doNetworkTest(this) },
                 onLandscapeModeChanged = { landscape ->
                     applyOrientationAndFullscreen(landscape)
                 },
@@ -157,6 +163,19 @@ class MoonlightComposeActivity : ComponentActivity() {
                 ?: details.localAddress?.address
                 ?: details.manualAddress?.address
                 ?: "Discovering..."
+            val info = buildString {
+                appendLine("Name: ${details.name ?: "Unknown"}")
+                appendLine("UUID: ${details.uuid}")
+                appendLine("State: ${details.state} · Pair: ${details.pairState}")
+                appendLine("Active: ${details.activeAddress ?: "None"}")
+                appendLine("Local: ${details.localAddress ?: "None"}")
+                appendLine("Remote: ${details.remoteAddress ?: "None"}")
+                appendLine("Manual: ${details.manualAddress ?: "None"}")
+                appendLine("IPv6: ${details.ipv6Address ?: "None"}")
+                appendLine("MAC: ${details.macAddress ?: "Unknown"}")
+                appendLine("HTTPS Port: ${details.httpsPort}")
+                append("Running App ID: ${details.runningGameId}")
+            }
             hostSummaries.add(
                 PairedHostSummary(
                     id = details.uuid,
@@ -164,6 +183,10 @@ class MoonlightComposeActivity : ComponentActivity() {
                     address = addr,
                     online = online,
                     activeModeLabel = statusText,
+                    paired = paired,
+                    runningGameId = details.runningGameId,
+                    macAddress = details.macAddress,
+                    detailsText = info,
                 )
             )
         }
@@ -269,6 +292,8 @@ class MoonlightComposeActivity : ComponentActivity() {
                                 id = idStr,
                                 title = app.appName,
                                 category = if (app.appName.contains("Desktop", ignoreCase = true)) "Remote Desktop" else "Sunshine App",
+                                isRunning = computer.runningGameId != 0 && computer.runningGameId == app.appId,
+                                hdrSupported = app.isHdrSupported,
                             )
                         )
                     }
@@ -314,6 +339,81 @@ class MoonlightComposeActivity : ComponentActivity() {
                 Toast.makeText(this, "No apps returned by ${onlinePaired.name}", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    private fun sendWol(hostId: String) {
+        val computer = discoveredComputers[hostId] ?: return
+        Thread {
+            try {
+                WakeOnLanSender.sendWolPacket(computer)
+                runOnUiThread {
+                    Toast.makeText(this, getString(R.string.wol_sent_msg), Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "${getString(R.string.wol_fail_msg)}: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun quitRunningApp(hostId: String) {
+        val binder = managerBinder ?: return
+        val computer = discoveredComputers[hostId] ?: return
+        if (computer.runningGameId == 0) {
+            Toast.makeText(this, "No app currently running on ${computer.name}", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val runningApp = hostNvApps[computer.runningGameId.toString()]
+            ?: NvApp("app", computer.runningGameId, false)
+        ServerHelper.doQuit(this, computer, runningApp, binder) {
+            computer.runningGameId = 0
+            runOnUiThread { rebuildHostSummaries() }
+        }
+    }
+
+    private fun unpairHost(hostId: String) {
+        val binder = managerBinder ?: return
+        val computer = discoveredComputers[hostId] ?: return
+        if (computer.state == ComputerDetails.State.OFFLINE || computer.activeAddress == null) {
+            Toast.makeText(this, getString(R.string.error_pc_offline), Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, getString(R.string.unpairing), Toast.LENGTH_SHORT).show()
+        Thread {
+            var message: String
+            try {
+                val httpConn = NvHTTP(
+                    ServerHelper.getCurrentAddressFromComputer(computer),
+                    computer.httpsPort,
+                    binder.uniqueId,
+                    computer.serverCert,
+                    PlatformBinding.getCryptoProvider(this),
+                )
+                httpConn.unpair()
+                message = if (httpConn.pairState == PairState.NOT_PAIRED) {
+                    computer.pairState = PairState.NOT_PAIRED
+                    binder.invalidateStateForComputer(computer.uuid)
+                    getString(R.string.unpair_success)
+                } else {
+                    getString(R.string.unpair_fail)
+                }
+            } catch (_: Exception) {
+                message = getString(R.string.unpair_error)
+            }
+            runOnUiThread {
+                rebuildHostSummaries()
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            }
+        }.start()
+    }
+
+    private fun removeHost(hostId: String) {
+        val binder = managerBinder ?: return
+        val computer = discoveredComputers.remove(hostId) ?: return
+        binder.removeComputer(computer)
+        rebuildHostSummaries()
+        Toast.makeText(this, "Removed ${computer.name}", Toast.LENGTH_SHORT).show()
     }
 
     private fun applyOrientationAndFullscreen(landscape: Boolean) {

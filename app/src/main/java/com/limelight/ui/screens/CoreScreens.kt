@@ -27,11 +27,14 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Gamepad
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -70,12 +73,18 @@ data class PairedHostSummary(
     val address: String,
     val online: Boolean,
     val activeModeLabel: String,
+    val paired: Boolean = false,
+    val runningGameId: Int = 0,
+    val macAddress: String? = null,
+    val detailsText: String = "",
 )
 
 data class HostAppSummary(
     val id: String,
     val title: String,
     val category: String,
+    val isRunning: Boolean = false,
+    val hdrSupported: Boolean = false,
 )
 
 @Composable
@@ -88,10 +97,98 @@ fun HomeScreen(
     onOpenHost: (PairedHostSummary) -> Unit,
     onLaunchApp: (HostAppSummary) -> Unit,
     onLaunchMode: (OperatingMode) -> Unit,
+    onWakeHost: (String) -> Unit,
+    onQuitRunningApp: (String) -> Unit,
+    onUnpairHost: (String) -> Unit,
+    onRemoveHost: (String) -> Unit,
+    onTestNetwork: () -> Unit,
     onOpenStudio: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val palette = LocalLunarPalette.current
+    var actionHost by remember { mutableStateOf<PairedHostSummary?>(null) }
+    var detailsHost by remember { mutableStateOf<PairedHostSummary?>(null) }
+
+    if (actionHost != null) {
+        val h = actionHost!!
+        AlertDialog(
+            onDismissRequest = { actionHost = null },
+            title = { Text(h.name) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("${h.address} · ${h.activeModeLabel}", style = MaterialTheme.typography.bodyMedium)
+                    if (!h.macAddress.isNullOrBlank()) {
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                onWakeHost(h.id)
+                                actionHost = null
+                            },
+                            label = { Text("Wake-on-LAN (WOL)") },
+                        )
+                    }
+                    if (h.runningGameId != 0) {
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                onQuitRunningApp(h.id)
+                                actionHost = null
+                            },
+                            label = { Text("Quit Running App") },
+                        )
+                    }
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            onTestNetwork()
+                            actionHost = null
+                        },
+                        label = { Text("Test Network Connection") },
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            detailsHost = h
+                            actionHost = null
+                        },
+                        label = { Text("View Host Details") },
+                    )
+                    if (h.paired && h.online) {
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                onUnpairHost(h.id)
+                                actionHost = null
+                            },
+                            label = { Text("Unpair PC") },
+                        )
+                    }
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            onRemoveHost(h.id)
+                            actionHost = null
+                        },
+                        label = { Text("Delete PC") },
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { actionHost = null }) { Text("Close") }
+            },
+        )
+    }
+
+    if (detailsHost != null) {
+        AlertDialog(
+            onDismissRequest = { detailsHost = null },
+            title = { Text("Host Details") },
+            text = { Text(detailsHost!!.detailsText, style = MaterialTheme.typography.bodyMedium) },
+            confirmButton = {
+                TextButton(onClick = { detailsHost = null }) { Text("OK") }
+            },
+        )
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -203,6 +300,9 @@ fun HomeScreen(
                                     .clip(CircleShape)
                                     .background(if (host.online) palette.statusConnected else palette.statusOffline),
                             )
+                            IconButton(onClick = { actionHost = host }) {
+                                Icon(Icons.Rounded.MoreVert, contentDescription = "Host Options", tint = palette.textSecondary)
+                            }
                         }
                     }
                 }
@@ -239,6 +339,7 @@ fun HostLibraryScreen(
     hostName: String,
     apps: List<HostAppSummary>,
     onLaunchApp: (HostAppSummary) -> Unit,
+    onQuitRunningApp: () -> Unit,
     onBack: () -> Unit,
 ) {
     val palette = LocalLunarPalette.current
@@ -246,6 +347,7 @@ fun HostLibraryScreen(
     val filtered = remember(apps, query) {
         if (query.isBlank()) apps else apps.filter { it.title.contains(query, ignoreCase = true) }
     }
+    val hasRunning = apps.any { it.isRunning }
 
     Column(
         modifier = Modifier
@@ -256,11 +358,16 @@ fun HostLibraryScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(hostName, style = MaterialTheme.typography.headlineMedium, color = palette.textPrimary)
                 Text("Host Application Library", style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
             }
-            FilterChip(selected = false, onClick = onBack, label = { Text("Back") })
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (hasRunning) {
+                    FilterChip(selected = true, onClick = onQuitRunningApp, label = { Text("Quit App") })
+                }
+                FilterChip(selected = false, onClick = onBack, label = { Text("Back") })
+            }
         }
 
         OutlinedTextField(
@@ -281,13 +388,18 @@ fun HostLibraryScreen(
                 Column(
                     modifier = Modifier
                         .clip(MaterialTheme.shapes.medium)
-                        .lunarGlassSurface()
+                        .lunarGlassSurface(active = app.isRunning)
                         .clickable { onLaunchApp(app) }
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(app.title, style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
-                    Text(app.category, style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                    val meta = buildString {
+                        append(app.category)
+                        if (app.isRunning) append(" · Running")
+                        if (app.hdrSupported) append(" · HDR")
+                    }
+                    Text(meta, style = MaterialTheme.typography.labelMedium, color = if (app.isRunning) palette.statusConnected else palette.textSecondary)
                 }
             }
         }
@@ -300,6 +412,7 @@ fun SettingsScreen(
     onAppearanceChange: (LunarAppearance) -> Unit,
     accessibility: LunarAccessibilityConfig,
     onAccessibilityChange: (LunarAccessibilityConfig) -> Unit,
+    onTestNetwork: () -> Unit,
     onBack: () -> Unit,
 ) {
     val palette = LocalLunarPalette.current
@@ -447,13 +560,20 @@ fun SettingsScreen(
                         refreshSummary()
                     }
 
-                    FilterChip(
-                        selected = true,
-                        onClick = {
-                            context.startActivity(Intent(context, StreamSettings::class.java))
-                        },
-                        label = { Text("Open All Advanced Moonlight Settings") },
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = true,
+                            onClick = {
+                                context.startActivity(Intent(context, StreamSettings::class.java))
+                            },
+                            label = { Text("All Classic Settings") },
+                        )
+                        FilterChip(
+                            selected = false,
+                            onClick = onTestNetwork,
+                            label = { Text("Test Network") },
+                        )
+                    }
                 }
             }
         }
