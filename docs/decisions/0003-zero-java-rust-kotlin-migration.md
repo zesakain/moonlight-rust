@@ -23,8 +23,8 @@ We adopt a **Zero-Java target architecture** (~85% Rust core + ~15% thin Kotlin 
 
 | Phase | Legacy `.java` Targets | Replacement | Status |
 |---|---|---|---|
-| **Phase 1** | `WakeOnLanSender.java`, `NvHTTP.java` (XML parsing & HTTP serverinfo) | `crates/transport` (`wol.rs`, `nvhttp_client.rs`) + `crates/protocol` (`nvhttp.rs`) via `RustBridge` (`nativeSendWol`, `nativeParseAppListXml`, `nativeFetchServerInfoHttp`) | **In Progress** |
-| **Phase 2** | `PcView.java`, `AppView.java`, `AddComputerManually.java`, `ComputerManagerService.java`, `PairingManager.java`, `MdnsDiscoveryAgent.java` | Rust TLS/HTTPS + PIN pairing + mDNS in `crates/transport` + Kotlin `HostRepository` | Planned |
+| **Phase 1** | `WakeOnLanSender.java`, `NvHTTP.java` (XML parsing & HTTP serverinfo) | `crates/transport` (`wol.rs`, `nvhttp_client.rs`) + `crates/protocol` (`nvhttp.rs`) via `RustBridge` (`nativeSendWol`, `nativeParseAppListXml`, `nativeFetchServerInfoHttp`) | **Implemented** |
+| **Phase 2** | `PcView.java`, `AppView.java`, `AddComputerManually.java`, `ComputerManagerService.java`, `PairingManager.java`, `MdnsDiscoveryAgent.java` | Rust mDNS (`mdns.rs`), host probing (`nvhttp_client.rs`), pairing primitives (`pairing.rs`) + Kotlin `HostRepository.kt` & Compose `AddHostDialog` (TLS pairing handshake & full service retirement next) | **Partially Implemented** |
 | **Phase 3** | `VirtualController*.java`, `ControllerHandler.java`, `KeyboardTranslator.java` | Already superseded for touchscreen by `VirtualControllerCanvas` + `crates/virtual-controller` + `crates/input-engine`; physical controller routing to migrate to Rust | Partially Implemented |
 | **Phase 4** | `NvConnection.java`, `MoonBridge.java`, `moonlight-common-c` | Rust `crates/protocol` + `crates/transport` + `crates/streaming` + `crates/session` | Partially Implemented |
 | **Phase 5** | `Game.java`, `MediaCodecDecoderRenderer.java`, `AndroidAudioRenderer.java`, `PreferenceConfiguration.java` | Thin Kotlin `StreamingActivity.kt` + `MediaCodecVideoSink.kt` + `AudioTrackSink.kt` + `SettingsRepository.kt` | Planned |
