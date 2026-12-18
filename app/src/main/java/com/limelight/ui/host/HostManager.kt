@@ -47,8 +47,8 @@ class HostManager(private val context: Context) {
             identity.ensureLoaded()
             loadPersistedAndMigrateLegacy()
             onHostsChanged(sortedHosts())
-            pollAllHostsOnce(onHostsChanged)
             discoverMdnsAndProbe(onHostsChanged)
+            pollAllHostsOnce(onHostsChanged)
         }
         pollTask?.cancel(false)
         pollTask = executor.scheduleWithFixedDelay(

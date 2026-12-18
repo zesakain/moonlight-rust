@@ -3,9 +3,14 @@ package com.limelight.ui.host
 import android.util.Log
 import com.limelight.nvstream.jni.MoonBridge
 import com.limelight.rust.RustBridge
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
+import java.net.Proxy
 import java.security.cert.X509Certificate
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -36,12 +41,18 @@ class NvHttpClient(
     )
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .proxy(Proxy.NO_PROXY)
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
     // Pairing requests block on Sunshine/Apollo while waiting for user PIN entry
     private val pairingHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .proxy(Proxy.NO_PROXY)
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .build()
@@ -49,6 +60,9 @@ class NvHttpClient(
     private val httpsClient: OkHttpClient by lazy {
         val (sslCtx, trustManager) = identity.createSslContext(serverCert)
         OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .proxy(Proxy.NO_PROXY)
             .sslSocketFactory(sslCtx.socketFactory, trustManager)
             .hostnameVerifier(HostnameVerifier { _, _ -> true })
             .connectTimeout(5, TimeUnit.SECONDS)
@@ -57,8 +71,12 @@ class NvHttpClient(
     }
 
     private val pairingHttpsClient: OkHttpClient by lazy {
-        val (sslCtx, trustManager) = identity.createSslContext(serverCert)
+        // During pairing step 5, trust the newly presented server cert while presenting our client cert
+        val (sslCtx, trustManager) = identity.createSslContext(null)
         OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .proxy(Proxy.NO_PROXY)
             .sslSocketFactory(sslCtx.socketFactory, trustManager)
             .hostnameVerifier(HostnameVerifier { _, _ -> true })
             .connectTimeout(5, TimeUnit.SECONDS)
@@ -91,9 +109,11 @@ class NvHttpClient(
     fun getServerInfoHttpsOnly(): String? {
         return try {
             val path = "/serverinfo?uniqueid=$uniqueId&uuid=${randomUuid()}"
-            getHttps(path)
+            val xml = getHttps(path)
+            Log.i(TAG, "HTTPS /serverinfo OK for $address:$httpsPort (PairStatus=${extractTag(xml, "PairStatus")})")
+            xml
         } catch (e: Exception) {
-            Log.d(TAG, "HTTPS /serverinfo check failed for $address:$httpsPort: ${e.message}")
+            Log.w(TAG, "HTTPS /serverinfo check failed for $address:$httpsPort: ${e.javaClass.simpleName}: ${e.message}")
             null
         }
     }
@@ -208,9 +228,9 @@ class NvHttpClient(
                             "${req.path}?${req.query}"
                         }
                         val responseText = if (req.useHttps) {
-                            getHttps(fullPath, pairing = true)
+                            sendRequest(https = true, path = fullPath, pairing = true, postBody = req.postBody, contentType = req.contentType)
                         } else {
-                            getHttp(fullPath, pairing = true)
+                            sendRequest(https = false, path = fullPath, pairing = true, postBody = req.postBody, contentType = req.contentType)
                         }
                         Log.i(TAG, "Pairing step: ${req.path} (https=${req.useHttps}) -> ${responseText.take(140)}")
                         prevBody = responseText.toByteArray(Charsets.UTF_8)
@@ -226,23 +246,48 @@ class NvHttpClient(
         }
     }
 
-    private fun getHttp(path: String, pairing: Boolean = false): String {
-        val url = "http://${hostForUrl()}:$httpPort$path"
-        val req = Request.Builder().url(url).get().build()
-        val client = if (pairing) pairingHttpClient else httpClient
-        client.newCall(req).execute().use { resp ->
+    private fun sendRequest(
+        https: Boolean,
+        path: String,
+        pairing: Boolean = false,
+        postBody: ByteArray? = null,
+        contentType: String? = null,
+    ): String {
+        val scheme = if (https) "https" else "http"
+        val port = if (https) httpsPort else httpPort
+        val url = "$scheme://${hostForUrl()}:$port$path"
+        val builder = Request.Builder().url(url)
+        if (postBody != null) {
+            builder.post(postBody.toRequestBody(contentType?.toMediaTypeOrNull()))
+        } else {
+            builder.get()
+        }
+        val baseClient = when {
+            https && pairing -> pairingHttpsClient
+            https -> httpsClient
+            pairing -> pairingHttpClient
+            else -> httpClient
+        }
+        // Fresh SSLContext per HTTPS call avoids Conscrypt TLS session-ticket resumption,
+        // which Sunshine rejects with TLSV1_ALERT_INTERNAL_ERROR on the 2nd consecutive call.
+        val client = if (https) {
+            val (freshCtx, freshTm) = identity.createSslContext(if (pairing) null else serverCert)
+            baseClient.newBuilder()
+                .sslSocketFactory(freshCtx.socketFactory, freshTm)
+                .build()
+        } else {
+            baseClient
+        }
+        client.newCall(builder.build()).execute().use { resp ->
             return resp.body?.string().orEmpty()
         }
     }
 
-    private fun getHttps(path: String, pairing: Boolean = false): String {
-        val url = "https://${hostForUrl()}:$httpsPort$path"
-        val req = Request.Builder().url(url).get().build()
-        val client = if (pairing) pairingHttpsClient else httpsClient
-        client.newCall(req).execute().use { resp ->
-            return resp.body?.string().orEmpty()
-        }
-    }
+    private fun getHttp(path: String, pairing: Boolean = false): String =
+        sendRequest(https = false, path = path, pairing = pairing)
+
+    private fun getHttps(path: String, pairing: Boolean = false): String =
+        sendRequest(https = true, path = path, pairing = pairing)
 
     companion object {
         private const val TAG = "MoonlightRust"

@@ -165,45 +165,41 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 val riKeyHex = riAesKey.joinToString("") { "%02x".format(it) }
                 val riKeyId = ByteBuffer.wrap(riAesIv, 0, 4).int
 
-                val identityDir = File(filesDir, "rust_identity").absolutePath
-                var rtspUrl = HostRepository.launchAppMtls(
-                    identityDir = identityDir,
-                    host = hostAddress,
+                val identity = com.limelight.ui.host.ClientIdentity(this).apply { ensureLoaded() }
+                val uniqueId = intent.getStringExtra("UniqueId") ?: "0123456789ABCDEF"
+                val httpClient = NvHttpClient(
+                    address = hostAddress,
+                    httpPort = httpPort,
                     httpsPort = httpsPort,
+                    uniqueId = uniqueId,
+                    identity = identity,
+                )
+
+                val serverInfoXml = httpClient.getServerInfoRaw(preferHttps = true)
+                val appVersion = NvHttpClient.extractTag(serverInfoXml, "appversion") ?: "7.1.431.-1"
+                val gfeVersion = NvHttpClient.extractTag(serverInfoXml, "GfeVersion") ?: "3.23.0.74"
+                val serverCodecModeSupport = NvHttpClient.extractTag(serverInfoXml, "ServerCodecModeSupport")
+                    ?.toIntOrNull()
+                    ?.takeIf { it != 0 }
+                    ?: 262145
+                val currentGame = NvHttpClient.extractTag(serverInfoXml, "currentgame")?.toIntOrNull() ?: 0
+                val action = if (currentGame != 0 && currentGame == appId) "resume" else "launch"
+
+                Log.i(TAG, "Launching $appName (id=$appId, action=$action, codecSupport=$serverCodecModeSupport) on $hostAddress")
+
+                val launchXml = httpClient.launchOrResumeApp(
+                    action = action,
                     appId = appId,
                     width = settings.width,
                     height = settings.height,
                     fps = settings.fps,
                     riKeyHex = riKeyHex,
                     riKeyId = riKeyId,
-                    localAudio = settings.playAudioOnHost,
-                    resume = false,
+                    playAudioOnHost = settings.playAudioOnHost,
+                    gamepadMask = if (operatingMode == LiveStreamOverlayHost.MODE_REMOTE_DESKTOP) 0 else 1,
                 )
-
-                if (rtspUrl.isNullOrBlank()) {
-                    val identity = com.limelight.ui.host.ClientIdentity(this).apply { ensureLoaded() }
-                    val uniqueId = intent.getStringExtra("UniqueId") ?: "0123456789ABCDEF"
-                    val httpClient = NvHttpClient(
-                        address = hostAddress,
-                        httpPort = httpPort,
-                        httpsPort = httpsPort,
-                        uniqueId = uniqueId,
-                        identity = identity,
-                    )
-                    val launchXml = httpClient.launchOrResumeApp(
-                        action = "launch",
-                        appId = appId,
-                        width = settings.width,
-                        height = settings.height,
-                        fps = settings.fps,
-                        riKeyHex = riKeyHex,
-                        riKeyId = riKeyId,
-                        playAudioOnHost = settings.playAudioOnHost,
-                        gamepadMask = if (operatingMode == LiveStreamOverlayHost.MODE_REMOTE_DESKTOP) 0 else 1,
-                    )
-                    rtspUrl = NvHttpClient.extractTag(launchXml, "sessionUrl0")
-                        ?: "rtsp://$hostAddress:48010"
-                }
+                val rtspUrl = NvHttpClient.extractTag(launchXml, "sessionUrl0")
+                    ?: "rtsp://$hostAddress:48010"
 
                 val videoRenderer = createVideoRenderer(surface)
                 val audioRenderer = createAudioRenderer()
@@ -220,10 +216,10 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
 
                 val err = MoonBridge.startConnection(
                     hostAddress,
-                    "7.1.431.-1",
-                    "3.20.3.63",
+                    appVersion,
+                    gfeVersion,
                     rtspUrl,
-                    0,
+                    serverCodecModeSupport,
                     settings.width,
                     settings.height,
                     settings.fps,
@@ -289,13 +285,14 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 receiveTimeUs: Long,
                 enqueueTimeUs: Long,
             ): Int {
-                val isKey = frameType == MoonBridge.FRAME_TYPE_IDR
+                val isCodecConfig = decodeUnitType != 0
+                val isKey = !isCodecConfig && frameType == MoonBridge.FRAME_TYPE_IDR
                 val slice = if (decodeUnitLength == decodeUnitData.size) {
                     decodeUnitData
                 } else {
                     decodeUnitData.copyOf(decodeUnitLength)
                 }
-                videoSink?.submitAccessUnit(slice, receiveTimeUs, isKey)
+                videoSink?.submitAccessUnit(slice, receiveTimeUs, isKey, isCodecConfig)
                 return MoonBridge.DR_OK
             }
 

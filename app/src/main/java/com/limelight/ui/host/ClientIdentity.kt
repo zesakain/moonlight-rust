@@ -5,17 +5,19 @@ import android.util.Base64
 import com.limelight.nvstream.jni.MoonBridge
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.security.KeyFactory
-import java.security.KeyStore
+import java.security.Principal
 import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.spec.PKCS8EncodedKeySpec
-import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.KeyManager
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
+import javax.net.ssl.X509KeyManager
 import javax.net.ssl.X509TrustManager
 
 /**
@@ -66,13 +68,21 @@ class ClientIdentity(context: Context) {
 
     fun createSslContext(expectedServerCert: X509Certificate? = null): Pair<SSLContext, X509TrustManager> {
         ensureLoaded()
-        val keyStore = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
-            load(null, null)
-            setKeyEntry("client", getPrivateKey(), CharArray(0), arrayOf(getCertificate()))
+        val clientCert = getCertificate()
+        val clientKey = getPrivateKey()
+
+        // Custom X509KeyManager unconditionally presents the self-signed client certificate
+        // to Sunshine/Apollo (Android's default KeyManagerFactory refuses when issuers list is empty).
+        val keyManager = object : X509KeyManager {
+            override fun chooseClientAlias(keyTypes: Array<out String>?, issuers: Array<out Principal>?, socket: Socket?): String =
+                "Limelight-RSA"
+            override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?): String? = null
+            override fun getCertificateChain(alias: String?): Array<X509Certificate> = arrayOf(clientCert)
+            override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? = null
+            override fun getPrivateKey(alias: String?): PrivateKey = clientKey
+            override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? = null
         }
-        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
-            init(keyStore, CharArray(0))
-        }
+
         val trustManager = object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
             override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
@@ -85,7 +95,7 @@ class ClientIdentity(context: Context) {
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
         }
         val sslContext = SSLContext.getInstance("TLS").apply {
-            init(kmf.keyManagers, arrayOf<TrustManager>(trustManager), SecureRandom())
+            init(arrayOf<KeyManager>(keyManager), arrayOf<TrustManager>(trustManager), SecureRandom())
         }
         return sslContext to trustManager
     }

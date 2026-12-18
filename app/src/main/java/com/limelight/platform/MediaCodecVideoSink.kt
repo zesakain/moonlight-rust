@@ -27,7 +27,12 @@ class MediaCodecVideoSink(
         codec = decoder
     }
 
-    fun submitAccessUnit(data: ByteArray, presentationTimeUs: Long, isKeyFrame: Boolean) {
+    fun submitAccessUnit(
+        data: ByteArray,
+        presentationTimeUs: Long,
+        isKeyFrame: Boolean,
+        isCodecConfig: Boolean = false,
+    ) {
         val decoder = codec ?: return
         val inputIdx = decoder.dequeueInputBuffer(5_000L)
         if (inputIdx >= 0) {
@@ -35,7 +40,9 @@ class MediaCodecVideoSink(
             if (inputBuf != null) {
                 inputBuf.clear()
                 inputBuf.put(data)
-                val flags = if (isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                var flags = 0
+                if (isCodecConfig) flags = flags or MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                if (isKeyFrame) flags = flags or MediaCodec.BUFFER_FLAG_KEY_FRAME
                 decoder.queueInputBuffer(inputIdx, 0, data.size, presentationTimeUs, flags)
             }
         }
