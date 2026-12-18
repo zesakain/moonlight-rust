@@ -117,6 +117,122 @@ object HostRepository {
         }
     }
 
+    data class PersistedHost(
+        val uuid: String,
+        val hostname: String,
+        val address: String,
+        val httpPort: Int,
+        val httpsPort: Int,
+        val macAddress: String?,
+        val paired: Boolean,
+        val currentGame: Int,
+    )
+
+    data class RemoteApp(
+        val id: Int,
+        val title: String,
+        val hdrSupported: Boolean,
+    )
+
+    fun initIdentity(identityDir: String): String {
+        if (!RustBridge.isNativeLoaded) return "0123456789ABCDEF"
+        return RustBridge.nativeInitIdentity(identityDir).ifBlank { "0123456789ABCDEF" }
+    }
+
+    fun loadPersistedHosts(storePath: String): List<PersistedHost> {
+        if (!RustBridge.isNativeLoaded) return emptyList()
+        return try {
+            val arr = JSONArray(RustBridge.nativeLoadHostsJson(storePath))
+            (0 until arr.length()).map { idx ->
+                val obj = arr.getJSONObject(idx)
+                PersistedHost(
+                    uuid = obj.getString("uuid"),
+                    hostname = obj.optString("hostname", "Sunshine Host"),
+                    address = obj.getString("address"),
+                    httpPort = obj.optInt("http_port", 47989),
+                    httpsPort = obj.optInt("https_port", 47984),
+                    macAddress = obj.optString("mac_address").ifBlank { null },
+                    paired = obj.optBoolean("paired", false),
+                    currentGame = obj.optInt("current_game", 0),
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun pairHostMtls(
+        identityDir: String,
+        host: String,
+        httpPort: Int,
+        httpsPort: Int,
+        pin: String,
+    ): Result<String> {
+        if (!RustBridge.isNativeLoaded) return Result.failure(IllegalStateException("Rust JNI not loaded"))
+        val resp = RustBridge.nativePairHostMtls(identityDir, host, httpPort, httpsPort, pin)
+        return if (resp.startsWith("OK:")) {
+            Result.success(resp.removePrefix("OK:"))
+        } else {
+            Result.failure(IllegalStateException(resp.removePrefix("ERR:")))
+        }
+    }
+
+    fun fetchAppListMtls(identityDir: String, host: String, httpsPort: Int): List<RemoteApp> {
+        if (!RustBridge.isNativeLoaded) return emptyList()
+        return try {
+            val arr = JSONArray(RustBridge.nativeFetchAppListMtls(identityDir, host, httpsPort))
+            (0 until arr.length()).map { idx ->
+                val obj = arr.getJSONObject(idx)
+                RemoteApp(
+                    id = obj.getInt("id"),
+                    title = obj.getString("title"),
+                    hdrSupported = obj.optBoolean("hdr_supported", false),
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun launchAppMtls(
+        identityDir: String,
+        host: String,
+        httpsPort: Int,
+        appId: Int,
+        width: Int,
+        height: Int,
+        fps: Int,
+        riKeyHex: String,
+        riKeyId: Int,
+        localAudio: Boolean,
+        resume: Boolean,
+    ): String? {
+        if (!RustBridge.isNativeLoaded) return null
+        return RustBridge.nativeLaunchAppMtls(
+            identityDir,
+            host,
+            httpsPort,
+            appId,
+            width,
+            height,
+            fps,
+            riKeyHex,
+            riKeyId,
+            if (localAudio) 1 else 0,
+            if (resume) 1 else 0,
+        ).ifBlank { null }
+    }
+
+    fun cancelAppMtls(identityDir: String, host: String, httpsPort: Int): Boolean {
+        return RustBridge.isNativeLoaded &&
+            RustBridge.nativeCancelAppMtls(identityDir, host, httpsPort) == 0
+    }
+
+    fun unpairHostMtls(identityDir: String, host: String, httpPort: Int): Boolean {
+        return RustBridge.isNativeLoaded &&
+            RustBridge.nativeUnpairHostMtls(identityDir, host, httpPort) == 0
+    }
+
     fun testHostConnectivity(host: String, httpPort: Int = 47989, httpsPort: Int = 47984): String {
         if (!RustBridge.isNativeLoaded) {
             return "Rust transport library not loaded."

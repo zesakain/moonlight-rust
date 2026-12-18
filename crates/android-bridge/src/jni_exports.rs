@@ -514,3 +514,184 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeEncodeMultiContr
         .map(|arr| arr.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeInitIdentity(
+    mut env: JNIEnv,
+    _class: JClass,
+    identity_dir: JString,
+) -> jstring {
+    let Ok(dir_s) = env.get_string(&identity_dir) else {
+        return to_jstring(&env, "");
+    };
+    let dir = std::path::Path::new(dir_s.to_str().unwrap_or_default());
+    match moonlight_transport::ClientIdentity::load_or_generate(dir) {
+        Ok(id) => to_jstring(&env, &id.unique_id),
+        Err(_) => to_jstring(&env, ""),
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativePairHostMtls(
+    mut env: JNIEnv,
+    _class: JClass,
+    identity_dir: JString,
+    host: JString,
+    http_port: jint,
+    https_port: jint,
+    pin: JString,
+) -> jstring {
+    let (Ok(dir_s), Ok(host_s), Ok(pin_s)) = (
+        env.get_string(&identity_dir),
+        env.get_string(&host),
+        env.get_string(&pin),
+    ) else {
+        return to_jstring(&env, "ERR:invalid JNI arguments");
+    };
+    let dir = std::path::Path::new(dir_s.to_str().unwrap_or_default());
+    let Ok(identity) = moonlight_transport::ClientIdentity::load_or_generate(dir) else {
+        return to_jstring(&env, "ERR:failed to load client identity");
+    };
+    match moonlight_transport::pair_with_host(
+        &identity,
+        host_s.to_str().unwrap_or_default(),
+        u16::try_from(http_port).unwrap_or(47989),
+        u16::try_from(https_port).unwrap_or(47984),
+        pin_s.to_str().unwrap_or_default(),
+        std::time::Duration::from_secs(30),
+    ) {
+        Ok(cert_pem) => to_jstring(&env, &format!("OK:{cert_pem}")),
+        Err(e) => to_jstring(&env, &format!("ERR:{e}")),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeFetchAppListMtls(
+    mut env: JNIEnv,
+    _class: JClass,
+    identity_dir: JString,
+    host: JString,
+    https_port: jint,
+) -> jstring {
+    let (Ok(dir_s), Ok(host_s)) = (env.get_string(&identity_dir), env.get_string(&host)) else {
+        return to_jstring(&env, "[]");
+    };
+    let dir = std::path::Path::new(dir_s.to_str().unwrap_or_default());
+    let Ok(identity) = moonlight_transport::ClientIdentity::load_or_generate(dir) else {
+        return to_jstring(&env, "[]");
+    };
+    match moonlight_transport::fetch_applist_mtls(
+        &identity,
+        host_s.to_str().unwrap_or_default(),
+        u16::try_from(https_port).unwrap_or(47984),
+        std::time::Duration::from_secs(5),
+    ) {
+        Ok(apps) => {
+            let json = serde_json::to_string(&apps).unwrap_or_else(|_| "[]".to_string());
+            to_jstring(&env, &json)
+        }
+        Err(_) => to_jstring(&env, "[]"),
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeLaunchAppMtls(
+    mut env: JNIEnv,
+    _class: JClass,
+    identity_dir: JString,
+    host: JString,
+    https_port: jint,
+    app_id: jint,
+    width: jint,
+    height: jint,
+    fps: jint,
+    ri_key_hex: JString,
+    ri_key_id: jint,
+    local_audio: jint,
+    resume: jint,
+) -> jstring {
+    let (Ok(dir_s), Ok(host_s), Ok(ri_s)) = (
+        env.get_string(&identity_dir),
+        env.get_string(&host),
+        env.get_string(&ri_key_hex),
+    ) else {
+        return to_jstring(&env, "");
+    };
+    let dir = std::path::Path::new(dir_s.to_str().unwrap_or_default());
+    let Ok(identity) = moonlight_transport::ClientIdentity::load_or_generate(dir) else {
+        return to_jstring(&env, "");
+    };
+    match moonlight_transport::launch_app_mtls(
+        &identity,
+        host_s.to_str().unwrap_or_default(),
+        u16::try_from(https_port).unwrap_or(47984),
+        app_id.max(0) as u32,
+        width.max(640) as u32,
+        height.max(360) as u32,
+        fps.max(30) as u32,
+        ri_s.to_str().unwrap_or_default(),
+        ri_key_id as u32,
+        local_audio != 0,
+        resume != 0,
+        std::time::Duration::from_secs(10),
+    ) {
+        Ok(res) => to_jstring(&env, &res.rtsp_session_url),
+        Err(_) => to_jstring(&env, ""),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeCancelAppMtls(
+    mut env: JNIEnv,
+    _class: JClass,
+    identity_dir: JString,
+    host: JString,
+    https_port: jint,
+) -> jint {
+    let (Ok(dir_s), Ok(host_s)) = (env.get_string(&identity_dir), env.get_string(&host)) else {
+        return -1;
+    };
+    let dir = std::path::Path::new(dir_s.to_str().unwrap_or_default());
+    let Ok(identity) = moonlight_transport::ClientIdentity::load_or_generate(dir) else {
+        return -2;
+    };
+    match moonlight_transport::cancel_app_mtls(
+        &identity,
+        host_s.to_str().unwrap_or_default(),
+        u16::try_from(https_port).unwrap_or(47984),
+        std::time::Duration::from_secs(5),
+    ) {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(_) => -3,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeUnpairHostMtls(
+    mut env: JNIEnv,
+    _class: JClass,
+    identity_dir: JString,
+    host: JString,
+    http_port: jint,
+) -> jint {
+    let (Ok(dir_s), Ok(host_s)) = (env.get_string(&identity_dir), env.get_string(&host)) else {
+        return -1;
+    };
+    let dir = std::path::Path::new(dir_s.to_str().unwrap_or_default());
+    let Ok(identity) = moonlight_transport::ClientIdentity::load_or_generate(dir) else {
+        return -2;
+    };
+    match moonlight_transport::unpair_host_mtls(
+        &identity,
+        host_s.to_str().unwrap_or_default(),
+        u16::try_from(http_port).unwrap_or(47989),
+        std::time::Duration::from_secs(5),
+    ) {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(_) => -3,
+    }
+}

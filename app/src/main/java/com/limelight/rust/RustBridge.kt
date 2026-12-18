@@ -60,6 +60,30 @@ object RustBridge {
         rightStickX: Short,
         rightStickY: Short,
     ): ByteArray
+    external fun nativeInitIdentity(identityDir: String): String
+    external fun nativePairHostMtls(
+        identityDir: String,
+        host: String,
+        httpPort: Int,
+        httpsPort: Int,
+        pin: String,
+    ): String
+    external fun nativeFetchAppListMtls(identityDir: String, host: String, httpsPort: Int): String
+    external fun nativeLaunchAppMtls(
+        identityDir: String,
+        host: String,
+        httpsPort: Int,
+        appId: Int,
+        width: Int,
+        height: Int,
+        fps: Int,
+        riKeyHex: String,
+        riKeyId: Int,
+        localAudio: Int,
+        resume: Int,
+    ): String
+    external fun nativeCancelAppMtls(identityDir: String, host: String, httpsPort: Int): Int
+    external fun nativeUnpairHostMtls(identityDir: String, host: String, httpPort: Int): Int
 
     fun parseDispatchPackets(json: String): List<DispatchPacket> {
         if (json.isBlank() || json == "[]") return emptyList()
