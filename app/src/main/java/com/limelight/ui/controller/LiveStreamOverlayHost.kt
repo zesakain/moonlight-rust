@@ -5,8 +5,6 @@ import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
-import com.limelight.nvstream.NvConnection
-import com.limelight.platform.NativeMoonBridgeInputSink
 import com.limelight.platform.StreamInputSink
 
 /**
@@ -58,24 +56,5 @@ object LiveStreamOverlayHost {
             ),
         )
         return dispatcher
-    }
-
-    @JvmStatic
-    fun attach(
-        activity: ComponentActivity,
-        rootContainer: FrameLayout,
-        operatingMode: String?,
-        connSupplier: () -> NvConnection?,
-        onToggleKeyboard: Runnable,
-        onDisconnect: Runnable,
-    ): LiveInputDispatcher {
-        return attachSink(
-            activity = activity,
-            rootContainer = rootContainer,
-            operatingMode = operatingMode,
-            sinkSupplier = { if (connSupplier() != null) NativeMoonBridgeInputSink else null },
-            onToggleKeyboard = { onToggleKeyboard.run() },
-            onDisconnect = { onDisconnect.run() },
-        )
     }
 }
