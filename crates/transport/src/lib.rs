@@ -6,6 +6,7 @@ pub mod crypto;
 pub mod host_store;
 pub mod mdns;
 pub mod nvhttp_client;
+pub mod nvhttp_mtls;
 pub mod pairing;
 pub mod rtsp_client;
 pub mod wol;
@@ -17,6 +18,10 @@ pub use mdns::{DiscoveredHost, MdnsError, discover_gamestream_hosts};
 pub use nvhttp_client::{
     DEFAULT_HTTP_PORT, HostConnectivityReport, HostProbeResult, NvHttpClientError, PortCheckResult,
     fetch_server_info_http, parse_host_and_port, probe_host, test_host_connectivity,
+};
+pub use nvhttp_mtls::{
+    ClientIdentity, LaunchResult, MtlsError, cancel_app_mtls, fetch_applist_mtls, launch_app_mtls,
+    pair_with_host, unpair_host_mtls,
 };
 pub use pairing::{
     PairStepResponse, aes128_ecb_decrypt, aes128_ecb_encrypt, derive_pairing_aes_key, generate_pin,
