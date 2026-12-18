@@ -38,6 +38,10 @@ object RustBridge {
     external fun nativeEditorUndo(handle: Long): String?
     external fun nativeEditorRedo(handle: Long): String?
 
+    external fun nativeSendWol(mac: String, broadcastIp: String): Int
+    external fun nativeParseAppListXml(xml: String): String
+    external fun nativeFetchServerInfoHttp(host: String, port: Int): String
+
     fun parseDispatchPackets(json: String): List<DispatchPacket> {
         if (json.isBlank() || json == "[]") return emptyList()
         val array = JSONArray(json)
