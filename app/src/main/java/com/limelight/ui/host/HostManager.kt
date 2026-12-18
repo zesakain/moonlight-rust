@@ -136,12 +136,19 @@ class HostManager(private val context: Context) {
                 timeoutMs = 2_500,
             )
             if (probed != null) {
-                var paired = probed.paired
-                var runningGame = host.runningGameId
+                var paired = host.paired
+                var runningGame = probed.let { host.runningGameId }
                 try {
-                    val xml = createHttpClient(host).getServerInfoRaw(preferHttps = true)
-                    paired = NvHttpClient.extractTag(xml, "PairStatus") == "1"
-                    runningGame = NvHttpClient.extractTag(xml, "currentgame")?.toIntOrNull() ?: 0
+                    // Use strict HTTPS mTLS so HTTP <PairStatus>0</PairStatus> never clobbers a paired host!
+                    val xml = createHttpClient(host).getServerInfoHttpsOnly()
+                    if (xml != null) {
+                        val ps = NvHttpClient.extractTag(xml, "PairStatus")
+                        if (ps != null) paired = ps == "1"
+                        runningGame = NvHttpClient.extractTag(xml, "currentgame")?.toIntOrNull() ?: runningGame
+                    } else if (host.serverCertPem != null) {
+                        // Keep paired state if cert exists and host is simply busy/transient
+                        paired = host.paired
+                    }
                 } catch (_: Exception) {
                 }
                 val updated = host.copy(
@@ -199,7 +206,6 @@ class HostManager(private val context: Context) {
                     db.rawQuery("SELECT UUID, ComputerName, Addresses, MacAddress, ServerCert FROM Computers", null).use { c ->
                         while (c.moveToNext()) {
                             val uuid = c.getString(0) ?: continue
-                            if (hosts.containsKey(uuid)) continue
                             val name = c.getString(1) ?: "Sunshine Host"
                             val addressesJson = c.getString(2) ?: "{}"
                             val mac = if (c.isNull(3)) null else c.getString(3)
@@ -215,6 +221,19 @@ class HostManager(private val context: Context) {
                             }
                             if (!certPem.isNullOrBlank()) {
                                 File(certDir, "$uuid.pem").writeText(certPem)
+                            }
+                            val existing = hosts[uuid]
+                            if (existing != null) {
+                                // Merge legacy paired cert even if rust_hosts.json already had an entry with paired=false!
+                                if (existing.serverCertPem.isNullOrBlank() && !certPem.isNullOrBlank()) {
+                                    hosts[uuid] = existing.copy(
+                                        paired = true,
+                                        serverCertPem = certPem,
+                                        macAddress = existing.macAddress ?: mac,
+                                    )
+                                    Log.i(TAG, "Merged legacy paired cert into existing host: ${existing.name} ($uuid)")
+                                }
+                                continue
                             }
                             val (addr, port) = parseBestAddress(addressesJson)
                             if (addr != null) {

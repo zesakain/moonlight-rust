@@ -84,6 +84,20 @@ class NvHttpClient(
         }
     }
 
+    /**
+     * Queries `/serverinfo` strictly over HTTPS mTLS so HTTP `<PairStatus>0</PairStatus>`
+     * never falsely marks an already-paired host as unpaired.
+     */
+    fun getServerInfoHttpsOnly(): String? {
+        return try {
+            val path = "/serverinfo?uniqueid=$uniqueId&uuid=${randomUuid()}"
+            getHttps(path)
+        } catch (e: Exception) {
+            Log.d(TAG, "HTTPS /serverinfo check failed for $address:$httpsPort: ${e.message}")
+            null
+        }
+    }
+
     fun getAppList(): List<AppEntry> {
         val rawXml = getHttps("/applist?uniqueid=$uniqueId&uuid=${randomUuid()}")
         if (RustBridge.isNativeLoaded) {
@@ -173,6 +187,7 @@ class NvHttpClient(
                     ?: return PairOutcome(false, errorMessage = "Pairing step returned null")
                 when (step.status) {
                     MoonBridge.LI_PS_OK -> {
+                        Log.i(TAG, "Pairing SUCCESS (certLen=${lastServerCertPem?.length ?: 0})")
                         return PairOutcome(true, serverCertPem = lastServerCertPem)
                     }
                     MoonBridge.LI_PS_INCORRECT_PIN -> {
@@ -192,12 +207,12 @@ class NvHttpClient(
                         } else {
                             "${req.path}?${req.query}"
                         }
-                        Log.i(TAG, "Pairing step: ${req.path} (https=${req.useHttps})")
                         val responseText = if (req.useHttps) {
                             getHttps(fullPath, pairing = true)
                         } else {
                             getHttp(fullPath, pairing = true)
                         }
+                        Log.i(TAG, "Pairing step: ${req.path} (https=${req.useHttps}) -> ${responseText.take(140)}")
                         prevBody = responseText.toByteArray(Charsets.UTF_8)
                     }
                     else -> return PairOutcome(false, errorMessage = "Pairing failed (status=${step.status})")
