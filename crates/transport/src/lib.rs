@@ -7,6 +7,7 @@ pub mod host_store;
 pub mod mdns;
 pub mod nvhttp_client;
 pub mod pairing;
+pub mod rtsp_client;
 pub mod wol;
 
 pub use controller_client::ControllerOnlyClient;
@@ -20,5 +21,8 @@ pub use nvhttp_client::{
 pub use pairing::{
     PairStepResponse, aes128_ecb_decrypt, aes128_ecb_encrypt, derive_pairing_aes_key, generate_pin,
     parse_pair_response, random_bytes_16,
+};
+pub use rtsp_client::{
+    DEFAULT_RTSP_PORT, RtspClientError, RtspNegotiatedSession, perform_rtsp_handshake,
 };
 pub use wol::{build_wol_magic_packet, parse_mac_address, send_wol_packet};
