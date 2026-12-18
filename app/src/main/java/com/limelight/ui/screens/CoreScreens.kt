@@ -48,6 +48,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
+import android.preference.PreferenceManager
+import androidx.compose.ui.platform.LocalContext
+import com.limelight.binding.audio.AndroidAudioRenderer
 import com.limelight.rust.OperatingMode
 import com.limelight.ui.shaders.lunarGlassSurface
 import com.limelight.ui.theme.LocalLunarPalette
@@ -293,7 +296,14 @@ fun SettingsScreen(
     onBack: () -> Unit,
 ) {
     val palette = LocalLunarPalette.current
+    val context = LocalContext.current
     var search by remember { mutableStateOf("") }
+    var audioOnServer by remember {
+        mutableStateOf(
+            PreferenceManager.getDefaultSharedPreferences(context)
+                .getBoolean("checkbox_host_audio", false)
+        )
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -319,6 +329,48 @@ fun SettingsScreen(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+        }
+
+        if ("audio sound server client pc hp speaker".contains(search.lowercase()) || search.isBlank()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.medium)
+                        .lunarGlassSurface()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("Stream Audio Output", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                    Text(
+                        "Choose whether game & desktop audio plays on your phone (Client) or PC speakers (Server).",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textSecondary,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = !audioOnServer,
+                            onClick = {
+                                audioOnServer = false
+                                AndroidAudioRenderer.clientAudioMuted = false
+                                PreferenceManager.getDefaultSharedPreferences(context)
+                                    .edit().putBoolean("checkbox_host_audio", false).apply()
+                            },
+                            label = { Text("Client (HP)") },
+                        )
+                        FilterChip(
+                            selected = audioOnServer,
+                            onClick = {
+                                audioOnServer = true
+                                AndroidAudioRenderer.clientAudioMuted = true
+                                PreferenceManager.getDefaultSharedPreferences(context)
+                                    .edit().putBoolean("checkbox_host_audio", true).apply()
+                            },
+                            label = { Text("Server (PC)") },
+                        )
+                    }
+                }
+            }
         }
 
         if ("appearance theme oled dark light".contains(search.lowercase()) || search.isBlank()) {

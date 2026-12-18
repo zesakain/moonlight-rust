@@ -467,6 +467,11 @@ public class Game extends ComponentActivity implements SurfaceHolder.Callback,
             }
         }
 
+        String earlyOperatingMode = getIntent().getStringExtra(LiveStreamOverlayHost.EXTRA_OPERATING_MODE);
+        boolean isControllerOnlyMode = LiveStreamOverlayHost.MODE_CONTROLLER_ONLY.equals(earlyOperatingMode);
+        boolean playAudioOnServer = isControllerOnlyMode || prefConfig.playHostAudio;
+        com.limelight.binding.audio.AndroidAudioRenderer.clientAudioMuted = playAudioOnServer;
+
         StreamConfiguration config = new StreamConfiguration.Builder()
                 .setResolution(prefConfig.width, prefConfig.height)
                 .setLaunchRefreshRate(prefConfig.fps)
@@ -474,7 +479,7 @@ public class Game extends ComponentActivity implements SurfaceHolder.Callback,
                 .setApp(app)
                 .setBitrate(prefConfig.bitrate)
                 .setEnableSops(prefConfig.enableSops)
-                .enableLocalAudioPlayback(prefConfig.playHostAudio)
+                .enableLocalAudioPlayback(playAudioOnServer)
                 .setMaxPacketSize(1392)
                 .setRemoteConfiguration(StreamConfiguration.STREAM_CFG_AUTO) // NvConnection will perform LAN and VPN detection
                 .setSupportedVideoFormats(supportedVideoFormats)

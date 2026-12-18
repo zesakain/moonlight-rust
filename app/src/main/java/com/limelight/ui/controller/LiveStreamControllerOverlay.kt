@@ -1,6 +1,8 @@
 package com.limelight.ui.controller
 
 import android.content.Context
+import android.preference.PreferenceManager
+import com.limelight.binding.audio.AndroidAudioRenderer
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -147,6 +149,12 @@ fun LiveStreamControllerOverlay(
     var material by remember { mutableStateOf(ControllerMaterialPreset.FrostedGlass) }
     var opacity by remember { mutableFloatStateOf(0.78f) }
     var leftHanded by remember { mutableStateOf(false) }
+    var audioOnServer by remember {
+        mutableStateOf(
+            PreferenceManager.getDefaultSharedPreferences(context)
+                .getBoolean("checkbox_host_audio", false)
+        )
+    }
     var selectedEditId by remember { mutableStateOf<String?>(null) }
     var customKeySeq by remember { mutableIntStateOf(1) }
 
@@ -511,6 +519,33 @@ fun LiveStreamControllerOverlay(
 
                     Text("Opacity: ${(opacity * 100).toInt()}%", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
                     Slider(value = opacity, onValueChange = { opacity = it }, valueRange = 0.2f..1.0f)
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Audio Output", style = MaterialTheme.typography.bodyMedium, color = palette.textPrimary, modifier = Modifier.weight(1f))
+                        FilterChip(
+                            selected = !audioOnServer,
+                            onClick = {
+                                audioOnServer = false
+                                AndroidAudioRenderer.clientAudioMuted = false
+                                PreferenceManager.getDefaultSharedPreferences(context)
+                                    .edit().putBoolean("checkbox_host_audio", false).apply()
+                            },
+                            label = { Text("Client (HP)") },
+                        )
+                        FilterChip(
+                            selected = audioOnServer,
+                            onClick = {
+                                audioOnServer = true
+                                AndroidAudioRenderer.clientAudioMuted = true
+                                PreferenceManager.getDefaultSharedPreferences(context)
+                                    .edit().putBoolean("checkbox_host_audio", true).apply()
+                            },
+                            label = { Text("Server (PC)") },
+                        )
+                    }
 
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),

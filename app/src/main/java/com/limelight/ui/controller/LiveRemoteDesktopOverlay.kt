@@ -43,6 +43,9 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
+import android.preference.PreferenceManager
+import androidx.compose.ui.platform.LocalContext
+import com.limelight.binding.audio.AndroidAudioRenderer
 import com.limelight.nvstream.NvConnection
 import com.limelight.nvstream.input.KeyboardPacket
 import com.limelight.nvstream.input.MouseButtonPacket
@@ -69,10 +72,17 @@ fun LiveRemoteDesktopOverlay(
     onToggleKeyboard: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
+    val context = LocalContext.current
     var controlsVisible by remember { mutableStateOf(true) }
     var menuExpanded by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var sensitivity by remember { mutableFloatStateOf(1.35f) }
+    var audioOnServer by remember {
+        mutableStateOf(
+            PreferenceManager.getDefaultSharedPreferences(context)
+                .getBoolean("checkbox_host_audio", false)
+        )
+    }
 
     var ctrlHeld by remember { mutableStateOf(false) }
     var shiftHeld by remember { mutableStateOf(false) }
@@ -392,6 +402,32 @@ fun LiveRemoteDesktopOverlay(
                     }
                     Text("Pointer Sensitivity: ${(sensitivity * 100).toInt()}%", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
                     Slider(value = sensitivity, onValueChange = { sensitivity = it }, valueRange = 0.5f..3.0f)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Audio Output", style = MaterialTheme.typography.bodyMedium, color = palette.textPrimary, modifier = Modifier.weight(1f))
+                        FilterChip(
+                            selected = !audioOnServer,
+                            onClick = {
+                                audioOnServer = false
+                                AndroidAudioRenderer.clientAudioMuted = false
+                                PreferenceManager.getDefaultSharedPreferences(context)
+                                    .edit().putBoolean("checkbox_host_audio", false).apply()
+                            },
+                            label = { Text("Client (HP)") },
+                        )
+                        FilterChip(
+                            selected = audioOnServer,
+                            onClick = {
+                                audioOnServer = true
+                                AndroidAudioRenderer.clientAudioMuted = true
+                                PreferenceManager.getDefaultSharedPreferences(context)
+                                    .edit().putBoolean("checkbox_host_audio", true).apply()
+                            },
+                            label = { Text("Server (PC)") },
+                        )
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = false,
