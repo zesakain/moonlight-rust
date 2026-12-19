@@ -17,9 +17,9 @@ import com.limelight.platform.StreamDiagnostics.Counter
  * host capture → RTP/UDP (moonlight-common-c `AudioStream.c`) → decrypt (AES-GCM/CBC) → FEC queue
  * → `opus_multistream_decode` (`callbacks.c`) → `MoonBridge.bridgeArPlaySample` → [writePcm].
  *
- * Writes are blocking with partial-write handling (like upstream Moonlight): a short write is
- * retried until the whole 5 ms frame is accepted, so no PCM is silently discarded. Every stage
- * increments a [StreamDiagnostics] counter.
+ * Writes are nonblocking where supported, so a stalled AudioTrack cannot hold
+ * the native audio decoder or prevent disconnect. Partial writes are counted;
+ * when its bounded buffer is full, stale unsent PCM is discarded.
  */
 class AudioTrackSink(
     private val sampleRateHz: Int = 48_000,
@@ -126,10 +126,13 @@ class AudioTrackSink(
             }
             StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DELIVERED, samples.size.toLong())
             var offset = 0
-            var stalls = 0
             while (offset < samples.size && !stopped) {
                 val written = try {
-                    t.write(samples, offset, samples.size - offset, AudioTrack.WRITE_BLOCKING)
+                    if (Build.VERSION.SDK_INT >= 23) {
+                        t.write(samples, offset, samples.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+                    } else {
+                        t.write(samples, offset, samples.size - offset)
+                    }
                 } catch (e: IllegalStateException) {
                     if (!stopped) {
                         StreamDiagnostics.inc(Counter.AUDIO_WRITE_ERRORS)
@@ -145,12 +148,9 @@ class AudioTrackSink(
                     return
                 }
                 if (written == 0) {
-                    if (++stalls > 4) {
-                        StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DISCARDED, (samples.size - offset).toLong())
-                        StreamDiagnostics.warnRateLimited("audio_stall", "AudioTrack accepted 0 samples repeatedly; dropping frame")
-                        return
-                    }
-                    continue
+                    StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DISCARDED, (samples.size - offset).toLong())
+                    StreamDiagnostics.warnRateLimited("audio_stall", "AudioTrack buffer full; dropping unsent PCM")
+                    return
                 }
                 if (written < samples.size - offset) StreamDiagnostics.inc(Counter.AUDIO_PARTIAL_WRITES)
                 StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_WRITTEN, written.toLong())

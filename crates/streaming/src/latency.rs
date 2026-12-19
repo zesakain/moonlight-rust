@@ -15,6 +15,18 @@ pub fn video_queue_limit(fps: u32) -> u32 {
     (fps.saturating_mul(150) / 1000).max(3)
 }
 
+/// Decoder refresh is expensive on constrained links. Only intervene for a
+/// sustained backlog, and leave enough time for the host to deliver a keyframe.
+pub fn video_queue_recovery_due(
+    fps: u32,
+    pending: u32,
+    overload_ms: u64,
+    since_refresh_ms: u64,
+) -> bool {
+    let limit = video_queue_limit(fps);
+    limit != 0 && pending > limit && overload_ms >= 250 && since_refresh_ms >= 2_000
+}
+
 /// Session-local congestion observer. The compatibility protocol negotiates a
 /// fixed bitrate, so recommendations apply to the NEXT connection only.
 /// Observe every three seconds while connected. A stable high WAN RTT alone is
@@ -118,6 +130,15 @@ mod tests {
         assert_eq!(video_queue_limit(0), 0);
         assert_eq!(video_queue_limit(10), 3);
         assert!(video_queue_limit(u32::MAX) > 0);
+    }
+
+    #[test]
+    fn burst_backlog_does_not_create_repeated_keyframe_requests() {
+        assert!(!video_queue_recovery_due(30, 7, 10, 3_000));
+        assert!(!video_queue_recovery_due(30, 7, 250, 500));
+        assert!(video_queue_recovery_due(30, 7, 250, 2_000));
+        assert!(!video_queue_recovery_due(30, 4, 500, 3_000));
+        assert!(!video_queue_recovery_due(0, 100, 500, 3_000));
     }
 
     #[test]

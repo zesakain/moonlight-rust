@@ -254,6 +254,12 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                     }
                 }
 
+                // MoonBridge owns process-wide native state. Serialize start/stop
+                // across activities so a late teardown cannot destroy a new stream.
+                synchronized(nativeLifecycleLock) {
+                if (streamStopped.get() || !surface.isValid) return@Thread
+                check(nativeOwner == null) { "Previous streaming session is still closing" }
+                nativeOwner = this@StreamingActivity
                 MoonBridge.setupBridge(videoRenderer, audioRenderer, listener)
 
                 val videoFormats = when {
@@ -299,9 +305,12 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
 
                 // STREAM_CFG_AUTO (2) lets moonlight-common-c auto-detect WAN/Tailscale vs LAN
                 // and optimize FEC/pacing; 1024-byte packets prevent IP fragmentation on VPN/Tailscale.
-                // Capabilities: RFI_HEVC (0x4) | RFI_AV1 (0x40) | INTRA_REFRESH (0x80) = 0xC4
-                // so Sunshine recovers from packet loss without giant IDR bitrate spikes.
-                val videoCapabilities = if (isControllerOnly) 0 else (0x04 or 0x40 or 0x80)
+                // The new decoder has not been validated for reference-frame
+                // invalidation or intra-refresh. Do not advertise unsupported
+                // recovery capabilities that can leave the reference chain broken.
+                val videoCapabilities = 0
+
+                if (streamStopped.get()) return@Thread
 
                 val err = MoonBridge.startConnection(
                     hostAddress,
@@ -330,11 +339,14 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                         finish()
                     }
                 }
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "StreamingActivity start failed", e)
                 runOnUiThread {
-                    Toast.makeText(this, "Stream error: ${e.message}", Toast.LENGTH_LONG).show()
-                    finish()
+                    if (!streamStopped.get()) {
+                        Toast.makeText(this, "Stream error: ${e.message}", Toast.LENGTH_LONG).show()
+                        finish()
+                    }
                 }
             }
         }.start()
@@ -343,8 +355,14 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     private fun createVideoRenderer(surface: Surface): VideoDecoderRenderer {
         return object : VideoDecoderRenderer() {
             private var queueLimit = 0
+            private var decoderFps = 0
+            private var overloadedSince = 0L
+            private var lastRefresh = 0L
 
             override fun setup(format: Int, width: Int, height: Int, redrawRate: Int): Int {
+                decoderFps = redrawRate
+                overloadedSince = 0
+                lastRefresh = 0
                 // Rust owns the queue budget. Older native libraries retain common-c's
                 // built-in overflow recovery instead of crashing on a missing symbol.
                 queueLimit = try {
@@ -369,7 +387,16 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                     hdr = (format and (MoonBridge.VIDEO_FORMAT_H265_MAIN10 or MoonBridge.VIDEO_FORMAT_AV1_MAIN10)) != 0,
                 )
                 return try {
-                    videoSink = MediaCodecVideoSink(mime, width, height, surface, redrawRate).also { it.start() }
+                    videoSink = MediaCodecVideoSink(mime, width, height, surface, redrawRate) { reason ->
+                        runOnUiThread {
+                            if (!streamStopped.get()) {
+                                Log.e(TAG, reason)
+                                Toast.makeText(this@StreamingActivity, reason, Toast.LENGTH_LONG).show()
+                                stopStream()
+                                finish()
+                            }
+                        }
+                    }.also { it.start() }
                     0
                 } catch (e: Exception) {
                     Log.e(TAG, "MediaCodecVideoSink setup failed", e)
@@ -399,14 +426,38 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 // A large native decode queue means we are playing old frames. Drop the
                 // dependent compressed frames through common-c's IDR recovery path rather
                 // than skipping arbitrary P-frames and corrupting the reference chain.
-                if (!isCodecConfig && !isKey && queueLimit > 0 && MoonBridge.getPendingVideoFrames() > queueLimit) {
-                    StreamDiagnostics.inc(Counter.VIDEO_QUEUE_RECOVERIES)
-                    StreamDiagnostics.idrRequests++
-                    return MoonBridge.DR_NEED_IDR
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (!isCodecConfig && !isKey && queueLimit > 0) {
+                    val pending = MoonBridge.getPendingVideoFrames()
+                    if (pending > queueLimit) {
+                        if (overloadedSince == 0L) overloadedSince = now
+                        val recover = try {
+                            RustBridge.nativeVideoQueueRecoveryDue(
+                                decoderFps, pending, now - overloadedSince,
+                                if (lastRefresh == 0L) Long.MAX_VALUE else now - lastRefresh,
+                            )
+                        } catch (_: UnsatisfiedLinkError) {
+                            queueLimit = 0
+                            false
+                        }
+                        if (recover) {
+                            lastRefresh = now
+                            overloadedSince = 0
+                            StreamDiagnostics.inc(Counter.VIDEO_QUEUE_RECOVERIES)
+                            StreamDiagnostics.idrRequests++
+                            return MoonBridge.DR_NEED_IDR
+                        }
+                    } else {
+                        overloadedSince = 0
+                    }
+                } else if (isKey) {
+                    overloadedSince = 0
                 }
                 val t0 = android.os.SystemClock.elapsedRealtimeNanos()
                 val ok = videoSink?.submitAccessUnit(decodeUnitData, decodeUnitLength, receiveTimeUs, isKey, isCodecConfig) ?: true
                 if (!ok) {
+                    lastRefresh = now
+                    overloadedSince = 0
                     StreamDiagnostics.idrRequests++
                     return MoonBridge.DR_NEED_IDR
                 }
@@ -600,7 +651,13 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         val monitor = object : Runnable {
             override fun run() {
                 if (!connected || streamStopped.get()) return
-                val packed = MoonBridge.getEstimatedRttInfo()
+                val packed = try {
+                    MoonBridge.getEstimatedRttInfo()
+                } catch (_: Exception) {
+                    -1L
+                } catch (_: UnsatisfiedLinkError) {
+                    -1L
+                }
                 val rtt = if (packed < 0L) -1 else (packed ushr 32).toInt()
                 val recommendation = try {
                     RustBridge.nativeObserveCongestion(
@@ -633,10 +690,22 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         StreamDiagnostics.dumpToLogcat("stopStream")
         inputDispatcher?.destroy()
         Thread {
-            try {
-                MoonBridge.stopConnection()
-                MoonBridge.cleanupBridge()
-            } catch (_: Exception) {
+            // Interrupt an in-flight native start, then wait for its return
+            // before calling stop/cleanup. The UI thread never blocks here.
+            if (nativeOwner === this@StreamingActivity) {
+                runCatching { MoonBridge.interruptConnection() }
+            }
+            synchronized(nativeLifecycleLock) {
+                if (nativeOwner === this@StreamingActivity) {
+                    try {
+                        MoonBridge.stopConnection()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Native stop failed", e)
+                    } finally {
+                        runCatching { MoonBridge.cleanupBridge() }
+                        nativeOwner = null
+                    }
+                }
             }
             videoSink?.stop()
             videoSink = null
@@ -685,5 +754,7 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     companion object {
         private const val TAG = "MoonlightRust"
+        private val nativeLifecycleLock = Any()
+        @Volatile private var nativeOwner: StreamingActivity? = null
     }
 }

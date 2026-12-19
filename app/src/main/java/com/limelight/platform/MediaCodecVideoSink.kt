@@ -1,19 +1,18 @@
 package com.limelight.platform
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 
 /**
- * Low-latency hardware video decoder sink (`MediaCodec`) with unstable-bitrate resilience:
- * - Requests Android low-latency & realtime decoder priority (`KEY_LOW_LATENCY`, `KEY_PRIORITY`).
- * - Synchronizes [submitAccessUnit] and [stop] so teardown never races the depacketizer thread.
- * - On input timeout returns `false` so the depacketizer requests a fresh IDR.
- * - An independent output thread prevents a decoded picture from waiting for the next network packet.
- * - On burst catch-up (multiple decoded frames queued after jitter), drops stale intermediate
- *   frames and renders only the newest frame so latency does not snowball.
+ * Android decoder adapter. All codec operations are serialized, but input never
+ * waits for a buffer while holding the lock: the output worker must be able to
+ * release buffers during a burst. Recover once with the basic codec configuration
+ * before reporting a terminal failure to the session owner.
  */
 class MediaCodecVideoSink(
     private val mimeType: String,
@@ -21,55 +20,100 @@ class MediaCodecVideoSink(
     private val height: Int,
     private val surface: Surface,
     private val fps: Int,
+    private val onFatalError: (String) -> Unit,
 ) {
     private val lock = Any()
-    @Volatile
-    private var stopped = false
+    @Volatile private var stopped = false
     private var codec: MediaCodec? = null
     private val bufferInfo = MediaCodec.BufferInfo()
     private var outputThread: Thread? = null
     private var outputFailed = false
+    private var fallbackUsed = false
+    private var consecutiveTimeouts = 0
+    private var lastProgressMs = 0L
+    private var lastPictureSubmitMs = 0L
+    private var failureReported = false
 
     fun start() {
         synchronized(lock) {
             stopped = false
-            val decoder = MediaCodec.createDecoderByType(mimeType)
-            try {
-                configureDecoder(decoder, withLowLatencyHints = true)
-            } catch (e: Exception) {
-                Log.w(TAG, "Low-latency MediaFormat hints rejected by $mimeType decoder; retrying basic format: ${e.message}")
-                decoder.reset()
-                configureDecoder(decoder, withLowLatencyHints = false)
-            }
-            decoder.start()
-            codec = decoder
             outputFailed = false
-            // A decoded picture may become ready after submitAccessUnit returns.
-            // Keep draining even if the next network frame is delayed or lost.
+            fallbackUsed = false
+            consecutiveTimeouts = 0
+            lastProgressMs = 0L
+            lastPictureSubmitMs = 0L
+            failureReported = false
+            codec = try {
+                openDecoder(true)
+            } catch (e: Exception) {
+                Log.w(TAG, "Low-latency decoder start failed; retrying basic configuration", e)
+                openDecoder(false)
+            }
             outputThread = Thread({ outputLoop() }, "MoonlightVideoOutput").also { it.start() }
         }
     }
 
-    private fun configureDecoder(decoder: MediaCodec, withLowLatencyHints: Boolean) {
-        val format = MediaFormat.createVideoFormat(mimeType, width, height)
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-        if (withLowLatencyHints) {
-            if (Build.VERSION.SDK_INT >= 30) {
-                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+    private fun openDecoder(withHints: Boolean): MediaCodec {
+        val decoder = MediaCodec.createDecoderByType(mimeType)
+        try {
+            val format = MediaFormat.createVideoFormat(mimeType, width, height)
+            if (withHints) {
+                format.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                if (Build.VERSION.SDK_INT >= 30 &&
+                    decoder.codecInfo.getCapabilitiesForType(mimeType)
+                        .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                ) {
+                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
+                if (Build.VERSION.SDK_INT >= 23) {
+                    format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                }
             }
-            if (Build.VERSION.SDK_INT >= 23) {
-                format.setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority
-            }
+            decoder.configure(format, surface, null, 0)
+            decoder.start()
+            return decoder
+        } catch (e: Exception) {
+            runCatching { decoder.release() }
+            throw e
         }
-        decoder.configure(format, surface, null, 0)
     }
 
-    /**
-     * Submits one Annex-B access unit to `MediaCodec`.
-     *
-     * @return `true` if queued cleanly, or `false` if the caller should return `DR_NEED_IDR` to
-     * recover immediately after packet loss / bitrate spike.
-     */
+    private fun closeCodecLocked() {
+        val decoder = codec ?: return
+        codec = null
+        runCatching { decoder.stop() }
+        runCatching { decoder.release() }
+    }
+
+    // Called under lock. An IDR (including parameter sets) is required after
+    // replacing a codec. Returning false tells common-c to regenerate that frame.
+    private fun recoverLocked(reason: String): Boolean {
+        if (stopped) return true
+        Log.w(TAG, "Decoder recovery: $reason")
+        if (!fallbackUsed && surface.isValid) {
+            fallbackUsed = true
+            closeCodecLocked()
+            try {
+                codec = openDecoder(false)
+                outputFailed = false
+                consecutiveTimeouts = 0
+                lastProgressMs = 0L
+                lastPictureSubmitMs = 0L
+                return false
+            } catch (e: Exception) {
+                Log.e(TAG, "Basic decoder recovery failed", e)
+            }
+        }
+        if (!failureReported) {
+            failureReported = true
+            // Do not call stopConnection on the native decode thread; the
+            // activity posts the error and shuts down from its lifecycle thread.
+            onFatalError("Video decoder stalled: $reason")
+        }
+        stopped = true
+        return true
+    }
+
     fun submitAccessUnit(
         data: ByteArray,
         length: Int,
@@ -79,89 +123,103 @@ class MediaCodecVideoSink(
     ): Boolean {
         if (stopped) return true
         if (length !in 1..data.size) return false
-        synchronized(lock) {
-            val decoder = codec ?: return true
-            if (stopped) return true
-            try {
-                // Drain ready outputs first to keep input buffers free during bitrate bursts.
-                if (outputFailed) {
-                    outputFailed = false
-                    return false
-                }
-                drainOutputs(decoder)
-
-                val inputIdx = decoder.dequeueInputBuffer(10_000L)
-                if (inputIdx < 0) {
-                    // Decoder stalled or backed up under unstable bitrate — request IDR recovery.
-                    StreamDiagnostics.warnRateLimited("video_input_timeout", "MediaCodec input buffer timeout; requesting IDR")
-                    return false
-                }
-                val inputBuf = decoder.getInputBuffer(inputIdx)
-                if (inputBuf != null) {
-                    if (length > inputBuf.capacity()) {
-                        Log.w(TAG, "Frame (${length}B) exceeds MediaCodec buffer (${inputBuf.capacity()}B); requesting IDR")
-                        decoder.queueInputBuffer(inputIdx, 0, 0, presentationTimeUs, 0)
+        val deadline = SystemClock.elapsedRealtime() + 40
+        while (!stopped) {
+            synchronized(lock) {
+                if (stopped) return true
+                val decoder = codec ?: return true
+                try {
+                    if (outputFailed) return recoverLocked("output failed")
+                    drainOutputs(decoder)
+                    val now = SystemClock.elapsedRealtime()
+                    // A network gap is not a decoder hang.
+                    if (lastPictureSubmitMs != 0L && now - lastPictureSubmitMs > 1_000) {
+                        lastProgressMs = 0L
+                    }
+                    if (lastProgressMs != 0L &&
+                        now - lastProgressMs > 2_000
+                    ) {
+                        return recoverLocked("no decoded output for two seconds")
+                    }
+                    val inputIdx = decoder.dequeueInputBuffer(0L)
+                    if (inputIdx >= 0) {
+                        val input = decoder.getInputBuffer(inputIdx)
+                        if (input == null || length > input.capacity()) {
+                            decoder.queueInputBuffer(inputIdx, 0, 0, presentationTimeUs, 0)
+                            StreamDiagnostics.warnRateLimited("video_input_size", "Decoder input buffer too small for $length bytes")
+                            if (++consecutiveTimeouts >= 3) return recoverLocked("input buffer too small")
+                            return false
+                        }
+                        input.clear()
+                        input.put(data, 0, length)
+                        var flags = 0
+                        if (isCodecConfig) flags = flags or MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                        if (isKeyFrame) flags = flags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+                        decoder.queueInputBuffer(inputIdx, 0, length, presentationTimeUs, flags)
+                        if (!isCodecConfig) {
+                            consecutiveTimeouts = 0
+                            lastPictureSubmitMs = SystemClock.elapsedRealtime()
+                            if (lastProgressMs == 0L) lastProgressMs = lastPictureSubmitMs
+                        }
+                        drainOutputs(decoder)
+                        return true
+                    }
+                    if (SystemClock.elapsedRealtime() >= deadline) {
+                        StreamDiagnostics.warnRateLimited("video_input_timeout", "Decoder input buffer wait expired")
+                        if (++consecutiveTimeouts >= 3) return recoverLocked("repeated input buffer timeouts")
                         return false
                     }
-                    inputBuf.clear()
-                    inputBuf.put(data, 0, length)
-                    var flags = 0
-                    if (isCodecConfig) flags = flags or MediaCodec.BUFFER_FLAG_CODEC_CONFIG
-                    if (isKeyFrame) flags = flags or MediaCodec.BUFFER_FLAG_KEY_FRAME
-                    decoder.queueInputBuffer(inputIdx, 0, length, presentationTimeUs, flags)
-                } else {
-                    decoder.queueInputBuffer(inputIdx, 0, 0, presentationTimeUs, 0)
-                    return false
+                } catch (e: Exception) {
+                    Log.w(TAG, "Decoder submission failed", e)
+                    return recoverLocked(e.message ?: "codec exception")
                 }
-                drainOutputs(decoder)
-                return true
-            } catch (e: MediaCodec.CodecException) {
-                if (!stopped) {
-                    Log.w(TAG, "MediaCodec CodecException (transient=${e.isTransient}, recoverable=${e.isRecoverable}): ${e.message}")
-                    if (e.isTransient || e.isRecoverable) {
-                        runCatching { decoder.flush() }
-                    }
-                    return false
-                }
-                return true
-            } catch (e: IllegalStateException) {
-                if (!stopped) {
-                    Log.w(TAG, "MediaCodec submitAccessUnit failed: ${e.message}")
-                    return false
-                }
-                return true
+            }
+            // Release the codec lock before waiting, so output can make progress.
+            try {
+                Thread.sleep(1)
+            } catch (_: InterruptedException) {
+                return stopped
             }
         }
+        return true
     }
 
-    /**
-     * Drains all decoded output buffers; if multiple frames arrived in a burst (jitter),
-     * drops older frames and renders only the most recent one to keep latency low.
-     */
     private fun drainOutputs(decoder: MediaCodec) {
         var pendingIdx = -1
-        while (!stopped) {
-            val outIdx = decoder.dequeueOutputBuffer(bufferInfo, 0L)
-            if (outIdx >= 0) {
-                if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                    decoder.releaseOutputBuffer(outIdx, false)
-                    continue
+        // Limit work per lock acquisition, even during a jitter burst.
+        try {
+            repeat(8) {
+                if (stopped) return@repeat
+                val idx = decoder.dequeueOutputBuffer(bufferInfo, 0L)
+                when {
+                    idx >= 0 -> {
+                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                            decoder.releaseOutputBuffer(idx, false)
+                        } else {
+                            if (pendingIdx >= 0) {
+                                decoder.releaseOutputBuffer(pendingIdx, false)
+                                StreamDiagnostics.inc(StreamDiagnostics.Counter.VIDEO_STALE_OUTPUTS)
+                            }
+                            pendingIdx = idx
+                        }
+                    }
+                    idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED ||
+                        idx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> Unit
+                    else -> return
                 }
-                if (pendingIdx >= 0) {
-                    // Drop stale frame so we render the latest one after a network burst.
-                    decoder.releaseOutputBuffer(pendingIdx, false)
-                    StreamDiagnostics.inc(StreamDiagnostics.Counter.VIDEO_STALE_OUTPUTS)
-                }
-                pendingIdx = outIdx
-            } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || outIdx == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) {
-                continue
-            } else {
-                break
             }
-        }
-        if (pendingIdx >= 0 && !stopped) {
-            decoder.releaseOutputBuffer(pendingIdx, true)
-            StreamDiagnostics.recordRenderedFrame()
+        } finally {
+            if (pendingIdx >= 0) {
+                if (stopped) {
+                    decoder.releaseOutputBuffer(pendingIdx, false)
+                } else {
+                    // RTP receive timestamps need not share Surface's clock.
+                    // Explicitly display immediately, never schedule by those PTS.
+                    decoder.releaseOutputBuffer(pendingIdx, System.nanoTime())
+                    lastProgressMs = SystemClock.elapsedRealtime()
+                    StreamDiagnostics.recordRenderedFrame()
+                }
+            }
         }
     }
 
@@ -173,20 +231,14 @@ class MediaCodecVideoSink(
                 if (!outputFailed) {
                     try {
                         drainOutputs(decoder)
-                    } catch (e: MediaCodec.CodecException) {
-                        if (e.isTransient || e.isRecoverable) {
-                            runCatching { decoder.flush() }
-                        }
+                    } catch (e: Exception) {
                         outputFailed = true
-                        StreamDiagnostics.warnRateLimited("video_output_codec", "MediaCodec output failed: ${e.message}")
-                    } catch (e: IllegalStateException) {
-                        outputFailed = true
-                        StreamDiagnostics.warnRateLimited("video_output", "MediaCodec output failed: ${e.message}")
+                        StreamDiagnostics.warnRateLimited("video_output", "Decoder output failed: ${e.message}")
                     }
                 }
             }
             try {
-                Thread.sleep(3)
+                Thread.sleep(4)
             } catch (_: InterruptedException) {
                 return
             }
@@ -198,17 +250,7 @@ class MediaCodecVideoSink(
         outputThread?.interrupt()
         outputThread = null
         synchronized(lock) {
-            codec?.run {
-                try {
-                    stop()
-                } catch (_: Exception) {
-                }
-                try {
-                    release()
-                } catch (_: Exception) {
-                }
-            }
-            codec = null
+            closeCodecLocked()
         }
     }
 

@@ -21,6 +21,23 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeVideoQueueLimit(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeVideoQueueRecoveryDue(
+    _env: JNIEnv,
+    _class: JClass,
+    fps: jint,
+    pending: jint,
+    overload_ms: jlong,
+    since_refresh_ms: jlong,
+) -> jboolean {
+    moonlight_streaming::latency::video_queue_recovery_due(
+        fps.max(0) as u32,
+        pending.max(0) as u32,
+        overload_ms.max(0) as u64,
+        since_refresh_ms.max(0) as u64,
+    ) as jboolean
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeObserveCongestion(
     env: JNIEnv,
     _class: JClass,
