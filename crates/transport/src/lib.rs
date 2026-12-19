@@ -11,7 +11,10 @@ pub mod pairing;
 pub mod rtsp_client;
 pub mod wol;
 
-pub use controller_client::ControllerOnlyClient;
+pub use controller_client::{
+    ControllerOnlyClient, ControllerOnlySession, DEFAULT_HEARTBEAT_INTERVAL, MAX_DISCRETE_QUEUE,
+    SessionStats,
+};
 pub use crypto::{SecureChannel, TransportError};
 pub use host_store::{HostRecord, HostStore, HostStoreError};
 pub use mdns::{DiscoveredHost, MdnsError, discover_gamestream_hosts};

@@ -4,26 +4,26 @@ import android.util.Log
 import com.limelight.platform.StreamDiagnostics.Counter
 import com.limelight.rust.RustBridge
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Genuine Controller-Only Mode [StreamInputSink] backed by Rust `ControllerOnlyClient`
+ * Genuine Controller-Only Mode [StreamInputSink] backed by Rust `ControllerOnlySession`
  * (ChaCha20-Poly1305 authenticated, replay-protected UDP frames; zero video, zero audio).
  *
- * Maintains a 1-second background heartbeat so the companion host (`moonlight-controller-host`)
- * keeps the session alive and automatically releases all held inputs on timeout or [close].
+ * Coalescing, bounded backpressure, 1-second heartbeats, and automatic UDP socket rebind
+ * are owned by the Rust worker thread (`moonlight-co-tx`) so UI touch calls never block
+ * and teardown cannot race with a background heartbeat thread.
  */
 class ControllerOnlyInputSink(
     private val host: String,
     private val port: Int,
     private val secret: String,
 ) : StreamInputSink {
-    @Volatile
-    private var handle: Long = 0L
+    private val handle = AtomicLong(0L)
     private val closed = AtomicBoolean(false)
-    private var heartbeatThread: Thread? = null
 
     val isConnected: Boolean
-        get() = handle != 0L && !closed.get()
+        get() = handle.get() != 0L && !closed.get()
 
     fun connect(): Boolean {
         if (!RustBridge.isNativeLoaded) {
@@ -35,49 +35,31 @@ class ControllerOnlyInputSink(
             Log.e(TAG, "Controller-Only connect failed for $host:$port (check host address & secret >= 8 chars)")
             return false
         }
-        handle = h
+        handle.set(h)
         closed.set(false)
         StreamDiagnostics.transition("CONNECTED", "mode=controller_only udp=$host:$port")
-        heartbeatThread = Thread({
-            while (!closed.get() && handle != 0L) {
-                try {
-                    Thread.sleep(1000L)
-                    val cur = handle
-                    if (!closed.get() && cur != 0L) {
-                        RustBridge.nativeControllerOnlyHeartbeat(cur)
-                    }
-                } catch (_: InterruptedException) {
-                    break
-                }
-            }
-        }, "ControllerOnlyHeartbeat").apply {
-            isDaemon = true
-            start()
-        }
         return true
     }
 
     fun releaseAll() {
-        val h = handle
-        if (h != 0L) {
+        val h = handle.get()
+        if (h != 0L && !closed.get()) {
             RustBridge.nativeControllerOnlyReleaseAll(h)
         }
     }
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
-        heartbeatThread?.interrupt()
-        heartbeatThread = null
-        val h = handle
-        handle = 0L
+        val h = handle.getAndSet(0L)
         if (h != 0L) {
+            // Rust Drop signals the worker thread, joins it cleanly, and sends ReleaseAll.
             RustBridge.nativeControllerOnlyDisconnect(h)
         }
         StreamDiagnostics.transition("STOPPING", "mode=controller_only")
     }
 
     private inline fun send(name: String, block: (Long) -> Int) {
-        val h = handle
+        val h = handle.get()
         if (h == 0L || closed.get()) {
             StreamDiagnostics.inc(Counter.SINK_UNAVAILABLE_DROPS)
             return

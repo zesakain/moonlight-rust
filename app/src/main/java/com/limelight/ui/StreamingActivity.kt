@@ -24,6 +24,8 @@ import com.limelight.nvstream.av.video.VideoDecoderRenderer
 import com.limelight.nvstream.jni.MoonBridge
 import com.limelight.platform.AudioMuteState
 import com.limelight.platform.AudioTrackSink
+import com.limelight.platform.CoalescingInputSink
+import com.limelight.platform.ControllerPowerGuard
 import com.limelight.platform.KeyEventTranslator
 import com.limelight.platform.StreamDiagnostics
 import com.limelight.platform.StreamDiagnostics.Counter
@@ -58,6 +60,9 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private var videoSink: MediaCodecVideoSink? = null
     private var audioSink: AudioTrackSink? = null
+    private var controllerPowerGuard: ControllerPowerGuard? = null
+    private var controllerOnlySink: CoalescingInputSink? = null
+    private var controllerOnlyWatchdog: Runnable? = null
     private val streamStarted = AtomicBoolean(false)
     private val streamStopped = AtomicBoolean(false)
     private val congestionHandler = Handler(Looper.getMainLooper())
@@ -93,7 +98,14 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
             return
         }
 
-        val sinkSupplier = { if (connected) NativeMoonBridgeInputSink else null }
+        val isControllerOnlyMode = operatingMode == LiveStreamOverlayHost.MODE_CONTROLLER_ONLY
+        if (isControllerOnlyMode) {
+            controllerPowerGuard = ControllerPowerGuard(this).also { it.acquire() }
+            controllerOnlySink = CoalescingInputSink(NativeMoonBridgeInputSink)
+        }
+        val activeSink: com.limelight.platform.StreamInputSink =
+            controllerOnlySink ?: NativeMoonBridgeInputSink
+        val sinkSupplier = { if (connected) activeSink else null }
         val touchpadController = StreamTouchpadController(sinkSupplier)
 
         rootContainer = FrameLayout(this).apply {
@@ -249,7 +261,9 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 val videoRenderer = if (isControllerOnly) createNoOpVideoRenderer() else createVideoRenderer(surface)
                 val audioRenderer = if (isControllerOnly) createNoOpAudioRenderer() else createAudioRenderer()
                 val listener = createConnectionListener {
-                    if (!isControllerOnly && settings.adaptiveBitrate) {
+                    if (isControllerOnly) {
+                        startControllerOnlyWatchdog()
+                    } else if (settings.adaptiveBitrate) {
                         startCongestionMonitor(settingsRepo, bandwidthKey, settings, reqBitrate)
                     }
                 }
@@ -700,13 +714,38 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         congestionHandler.postDelayed(monitor, 3000L)
     }
 
+    private fun startControllerOnlyWatchdog() {
+        controllerOnlyWatchdog?.let { congestionHandler.removeCallbacks(it) }
+        val watchdog = object : Runnable {
+            override fun run() {
+                if (!connected || streamStopped.get()) return
+                val packed = try {
+                    MoonBridge.getEstimatedRttInfo()
+                } catch (_: Throwable) {
+                    -1L
+                }
+                val rttMs = if (packed < 0L) -1 else (packed ushr 32).toInt()
+                Log.d(TAG, "Controller-Only keepalive check: connected=$connected rtt=${rttMs}ms")
+                congestionHandler.postDelayed(this, 15_000L)
+            }
+        }
+        controllerOnlyWatchdog = watchdog
+        congestionHandler.postDelayed(watchdog, 15_000L)
+    }
+
     private fun stopStream() {
         if (!streamStopped.compareAndSet(false, true)) return
         congestionMonitor?.let { congestionHandler.removeCallbacks(it) }
         congestionMonitor = null
+        controllerOnlyWatchdog?.let { congestionHandler.removeCallbacks(it) }
+        controllerOnlyWatchdog = null
         // Release through the still-connected input sink before shutting down.
         inputDispatcher?.releaseAll()
         connected = false
+        controllerOnlySink?.close()
+        controllerOnlySink = null
+        controllerPowerGuard?.release()
+        controllerPowerGuard = null
         StreamDiagnostics.transition("STOPPING")
         StreamDiagnostics.dumpToLogcat("stopStream")
         inputDispatcher?.destroy()

@@ -30,6 +30,7 @@ class LiveInputDispatcher(
     private val connProvider: () -> StreamInputSink?,
     private val onInvokeKeyboard: () -> Unit,
 ) {
+    private val stateLock = Any()
     private var rustHandle: Long = 0L
     private var rustProfileKey: String? = null
     private var viewportW = 1920f
@@ -37,7 +38,7 @@ class LiveInputDispatcher(
     private var fallbackLogged = false
 
     val isUsingRustEngine: Boolean
-        get() = RustBridge.isNativeLoaded && rustHandle != 0L
+        get() = synchronized(stateLock) { RustBridge.isNativeLoaded && rustHandle != 0L }
 
     // Fallback Kotlin state (only used when native .so is unavailable)
     private val heldKeysBySource = mutableMapOf<String, MutableSet<Int>>()
@@ -54,9 +55,9 @@ class LiveInputDispatcher(
     private var rightStickY: Short = 0
 
     /** Tells the Rust engine the real canvas size in pixels (stick radius, touchpad scale). */
-    fun setViewport(widthPx: Float, heightPx: Float) {
-        if (widthPx < 1f || heightPx < 1f) return
-        if (widthPx == viewportW && heightPx == viewportH) return
+    fun setViewport(widthPx: Float, heightPx: Float) = synchronized(stateLock) {
+        if (widthPx < 1f || heightPx < 1f) return@synchronized
+        if (widthPx == viewportW && heightPx == viewportH) return@synchronized
         viewportW = widthPx
         viewportH = heightPx
         if (rustHandle != 0L) RustBridge.nativeSetViewport(rustHandle, widthPx, heightPx)
@@ -103,49 +104,70 @@ class LiveInputDispatcher(
         leftHanded: Boolean = false,
     ) {
         StreamDiagnostics.inc(Counter.TOUCH_EVENTS)
-        val handle = ensureRustHandle(profile, leftHanded)
-        if (handle != 0L) {
-            val json = when (event) {
-                is ControllerTouchEvent.Down ->
-                    RustBridge.nativePointerDownComponent(handle, event.pointerId, event.componentId, event.normX, event.normY, 1920, 1080)
-                is ControllerTouchEvent.Move ->
-                    RustBridge.nativePointerMove(handle, event.pointerId, event.normX, event.normY, 1920, 1080)
-                is ControllerTouchEvent.Up ->
-                    RustBridge.nativePointerUp(handle, event.pointerId, event.normX, event.normY, 1920, 1080)
+        val rustPackets: List<DispatchPacket>? = synchronized(stateLock) {
+            val handle = ensureRustHandle(profile, leftHanded)
+            if (handle != 0L) {
+                val json = when (event) {
+                    is ControllerTouchEvent.Down ->
+                        RustBridge.nativePointerDownComponent(handle, event.pointerId, event.componentId, event.normX, event.normY, 1920, 1080)
+                    is ControllerTouchEvent.Move ->
+                        RustBridge.nativePointerMove(handle, event.pointerId, event.normX, event.normY, 1920, 1080)
+                    is ControllerTouchEvent.Up ->
+                        RustBridge.nativePointerUp(handle, event.pointerId, event.normX, event.normY, 1920, 1080)
+                }
+                RustBridge.parseDispatchPackets(json)
+            } else {
+                null
             }
-            val packets = RustBridge.parseDispatchPackets(json)
+        }
+        if (rustPackets != null) {
             StreamDiagnostics.inc(Counter.INPUT_EVENTS_GENERATED)
-            dispatchPackets(packets)
+            dispatchPackets(rustPackets)
             return
         }
 
         val comp = profile.components.find { it.id == event.componentId } ?: return
         StreamDiagnostics.inc(Counter.INPUT_EVENTS_GENERATED)
-        when (event) {
-            is ControllerTouchEvent.Down -> onDownFallback(comp, event.normX, event.normY, leftHanded)
-            is ControllerTouchEvent.Move -> onMoveFallback(comp, event.normX, event.normY, event.deltaX, event.deltaY, leftHanded)
-            is ControllerTouchEvent.Up -> onUpFallback(comp)
+        synchronized(stateLock) {
+            when (event) {
+                is ControllerTouchEvent.Down -> onDownFallback(comp, event.normX, event.normY, leftHanded)
+                is ControllerTouchEvent.Move -> onMoveFallback(comp, event.normX, event.normY, event.deltaX, event.deltaY, leftHanded)
+                is ControllerTouchEvent.Up -> onUpFallback(comp)
+            }
         }
     }
 
     fun releaseAll() {
-        if (rustHandle != 0L) {
-            val json = RustBridge.nativeReleaseAll(rustHandle, 1920, 1080)
-            dispatchPackets(RustBridge.parseDispatchPackets(json))
-            return
+        val rustPackets: List<DispatchPacket>? = synchronized(stateLock) {
+            if (rustHandle != 0L) {
+                val json = RustBridge.nativeReleaseAll(rustHandle, 1920, 1080)
+                RustBridge.parseDispatchPackets(json)
+            } else {
+                releaseAllFallback()
+                null
+            }
         }
-        releaseAllFallback()
+        if (rustPackets != null) {
+            dispatchPackets(rustPackets)
+        }
     }
 
     fun destroy() {
-        if (rustHandle != 0L) {
-            val json = RustBridge.nativeReleaseAll(rustHandle, 1920, 1080)
-            dispatchPackets(RustBridge.parseDispatchPackets(json))
-            RustBridge.nativeDestroyController(rustHandle)
-            rustHandle = 0L
-            rustProfileKey = null
-        } else {
-            releaseAllFallback()
+        val rustPackets: List<DispatchPacket>? = synchronized(stateLock) {
+            if (rustHandle != 0L) {
+                val json = RustBridge.nativeReleaseAll(rustHandle, 1920, 1080)
+                val packets = RustBridge.parseDispatchPackets(json)
+                RustBridge.nativeDestroyController(rustHandle)
+                rustHandle = 0L
+                rustProfileKey = null
+                packets
+            } else {
+                releaseAllFallback()
+                null
+            }
+        }
+        if (rustPackets != null) {
+            dispatchPackets(rustPackets)
         }
     }
 

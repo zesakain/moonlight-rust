@@ -14,6 +14,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.limelight.platform.ControllerOnlyInputSink
+import com.limelight.platform.ControllerPowerGuard
 import com.limelight.platform.InputProtocolConstants
 import com.limelight.platform.KeyEventTranslator
 import com.limelight.platform.StreamDiagnostics
@@ -32,6 +33,7 @@ class ControllerOnlyActivity : ComponentActivity() {
     private lateinit var inputSurface: StreamSurfaceView
     private var sink: ControllerOnlyInputSink? = null
     private var inputDispatcher: LiveInputDispatcher? = null
+    private var powerGuard: ControllerPowerGuard? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,6 +54,7 @@ class ControllerOnlyActivity : ComponentActivity() {
 
         StreamDiagnostics.reset()
         StreamDiagnostics.transition("STARTING", "controller_only @ $host:$port")
+        powerGuard = ControllerPowerGuard(this).also { it.acquire() }
 
         val udpSink = ControllerOnlyInputSink(host, port, secret)
         sink = udpSink
@@ -151,6 +154,8 @@ class ControllerOnlyActivity : ComponentActivity() {
         inputDispatcher = null
         sink?.close()
         sink = null
+        powerGuard?.release()
+        powerGuard = null
         StreamDiagnostics.dumpToLogcat("controllerOnlyStop")
     }
 
