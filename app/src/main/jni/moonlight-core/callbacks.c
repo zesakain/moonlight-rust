@@ -308,13 +308,17 @@ void BridgeClStageFailed(int stage, int errorCode) {
     (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeClStageFailedMethod, stage, errorCode);
 }
 
+extern volatile int gDiagConnectionActive;
+
 void BridgeClConnectionStarted(void) {
+    __atomic_store_n(&gDiagConnectionActive, 1, __ATOMIC_RELEASE);
     JNIEnv* env = GetThreadEnv();
 
     (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeClConnectionStartedMethod);
 }
 
 void BridgeClConnectionTerminated(int errorCode) {
+    __atomic_store_n(&gDiagConnectionActive, 0, __ATOMIC_RELEASE);
     JNIEnv* env = GetThreadEnv();
 
     (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeClConnectionTerminatedMethod, errorCode);

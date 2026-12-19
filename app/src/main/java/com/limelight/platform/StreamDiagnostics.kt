@@ -93,7 +93,12 @@ object StreamDiagnostics {
     }
 
     fun perfOverlayText(): String {
-        val rttPacked = try { MoonBridge.getEstimatedRttInfo() } catch (_: Throwable) { -1L }
+        val isLive = sessionState == "CONNECTED"
+        val rttPacked = if (isLive) {
+            try { MoonBridge.getEstimatedRttInfo() } catch (_: Throwable) { -1L }
+        } else {
+            -1L
+        }
         val rttText = if (rttPacked >= 0L) {
             val rtt = (rttPacked ushr 32).toInt()
             val jitter = (rttPacked and 0xFFFF_FFFFL).toInt()
@@ -101,7 +106,11 @@ object StreamDiagnostics {
         } else {
             "—"
         }
-        val pending = try { MoonBridge.getPendingVideoFrames() } catch (_: Throwable) { 0 }
+        val pending = if (isLive) {
+            try { MoonBridge.getPendingVideoFrames() } catch (_: Throwable) { 0 }
+        } else {
+            0
+        }
         val hdrTag = if (hdrActive) " HDR" else ""
         val fpsPart = if (videoTargetFps > 0) "$liveFps/$videoTargetFps FPS" else "$liveFps FPS"
         val resPart = if (videoWidth > 0) "${videoWidth}×${videoHeight}" else "—"

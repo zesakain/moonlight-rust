@@ -20,6 +20,7 @@ volatile long long gDiagAudioDecoded = 0;
 volatile long long gDiagAudioDecodeFailures = 0;
 volatile long long gDiagAudioPcmCallbacks = 0;
 volatile long long gDiagAudioLastFrameBytes = 0;
+volatile int gDiagConnectionActive = 0;
 
 static void DiagInput(int ret) {
     __atomic_fetch_add(&gDiagInputCalls, 1, __ATOMIC_RELAXED);
@@ -142,6 +143,7 @@ Java_com_limelight_nvstream_jni_MoonBridge_sendUtf8Text(JNIEnv *env, jclass claz
 
 JNIEXPORT void JNICALL
 Java_com_limelight_nvstream_jni_MoonBridge_stopConnection(JNIEnv *env, jclass clazz) {
+    __atomic_store_n(&gDiagConnectionActive, 0, __ATOMIC_RELEASE);
     LiStopConnection();
 }
 
@@ -186,6 +188,9 @@ Java_com_limelight_nvstream_jni_MoonBridge_getPendingAudioDuration(JNIEnv *env, 
 
 JNIEXPORT jint JNICALL
 Java_com_limelight_nvstream_jni_MoonBridge_getPendingVideoFrames(JNIEnv *env, jclass clazz) {
+    if (!__atomic_load_n(&gDiagConnectionActive, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
     return LiGetPendingVideoFrames();
 }
 
@@ -224,6 +229,9 @@ Java_com_limelight_nvstream_jni_MoonBridge_stringifyPortFlags(JNIEnv *env, jclas
 
 JNIEXPORT jlong JNICALL
 Java_com_limelight_nvstream_jni_MoonBridge_getEstimatedRttInfo(JNIEnv *env, jclass clazz) {
+    if (!__atomic_load_n(&gDiagConnectionActive, __ATOMIC_ACQUIRE)) {
+        return -1;
+    }
     uint32_t rtt, variance;
 
     if (!LiGetEstimatedRttInfo(&rtt, &variance)) {
