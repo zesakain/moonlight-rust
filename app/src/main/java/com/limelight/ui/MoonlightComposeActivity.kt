@@ -413,17 +413,6 @@ class MoonlightComposeActivity : ComponentActivity() {
     }
 
     private fun launchModeOnPairedHost(mode: OperatingMode) {
-        if (mode == OperatingMode.ControllerOnly) {
-            val prefs = getSharedPreferences("moonlight_controller_only", MODE_PRIVATE)
-            val fallbackHost = hostManager.sortedHosts().firstOrNull { it.online }?.address
-                ?: hostManager.sortedHosts().firstOrNull()?.address
-                ?: ""
-            coHostInput.value = prefs.getString("host", null)?.takeIf { it.isNotBlank() } ?: fallbackHost
-            coPortInput.value = prefs.getInt("port", ControllerOnlyActivity.DEFAULT_PORT).toString()
-            coSecretInput.value = prefs.getString("secret", "") ?: ""
-            showControllerOnlyDialog.value = true
-            return
-        }
         val onlinePaired = hostManager.sortedHosts().firstOrNull { it.online && it.paired }
         if (onlinePaired == null) {
             Toast.makeText(

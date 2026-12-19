@@ -178,11 +178,22 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     private fun startStreamAsync(surface: Surface) {
+        val isControllerOnly = operatingMode == LiveStreamOverlayHost.MODE_CONTROLLER_ONLY
         StreamDiagnostics.reset()
         StreamDiagnostics.transition("STARTING", "$appName @ $hostAddress mode=$operatingMode")
         val settings = SettingsRepository(this).readStreamConfig()
-        AudioMuteState.clientAudioMuted = settings.playAudioOnHost
-        Log.i(TAG, "Audio routing: playAudioOnHost=${settings.playAudioOnHost} (clientAudioMuted=${AudioMuteState.clientAudioMuted})")
+        val reqWidth = if (isControllerOnly) 640 else settings.width
+        val reqHeight = if (isControllerOnly) 360 else settings.height
+        val reqFps = if (isControllerOnly) 30 else settings.fps
+        val reqBitrate = if (isControllerOnly) 500 else settings.bitrateKbps
+        val reqPlayAudioOnHost = if (isControllerOnly) true else settings.playAudioOnHost
+
+        AudioMuteState.clientAudioMuted = reqPlayAudioOnHost
+        Log.i(
+            TAG,
+            "Stream config: mode=$operatingMode ${reqWidth}x${reqHeight}@${reqFps} (${reqBitrate}kbps), " +
+                "playAudioOnHost=$reqPlayAudioOnHost (clientAudioMuted=${AudioMuteState.clientAudioMuted})",
+        )
 
         Thread {
             try {
@@ -217,27 +228,28 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 val launchXml = httpClient.launchOrResumeApp(
                     action = action,
                     appId = appId,
-                    width = settings.width,
-                    height = settings.height,
-                    fps = settings.fps,
+                    width = reqWidth,
+                    height = reqHeight,
+                    fps = reqFps,
                     riKeyHex = riKeyHex,
                     riKeyId = riKeyId,
-                    playAudioOnHost = settings.playAudioOnHost,
+                    playAudioOnHost = reqPlayAudioOnHost,
                     gamepadMask = if (operatingMode == LiveStreamOverlayHost.MODE_REMOTE_DESKTOP) 0 else 1,
                 )
                 val rtspUrl = NvHttpClient.extractTag(launchXml, "sessionUrl0")
                     ?: "rtsp://$hostAddress:48010"
 
-                val videoRenderer = createVideoRenderer(surface)
-                val audioRenderer = createAudioRenderer()
+                val videoRenderer = if (isControllerOnly) createNoOpVideoRenderer() else createVideoRenderer(surface)
+                val audioRenderer = if (isControllerOnly) createNoOpAudioRenderer() else createAudioRenderer()
                 val listener = createConnectionListener()
 
                 MoonBridge.setupBridge(videoRenderer, audioRenderer, listener)
 
-                val videoFormats = when (settings.videoCodec) {
-                    "neverh265" -> MoonBridge.VIDEO_FORMAT_H264
-                    "forceh265" -> MoonBridge.VIDEO_FORMAT_H265
-                    "forceav1" -> MoonBridge.VIDEO_FORMAT_AV1_MAIN8
+                val videoFormats = when {
+                    isControllerOnly -> MoonBridge.VIDEO_FORMAT_H264
+                    settings.videoCodec == "neverh265" -> MoonBridge.VIDEO_FORMAT_H264
+                    settings.videoCodec == "forceh265" -> MoonBridge.VIDEO_FORMAT_H265
+                    settings.videoCodec == "forceav1" -> MoonBridge.VIDEO_FORMAT_AV1_MAIN8
                     else -> MoonBridge.VIDEO_FORMAT_H264 or MoonBridge.VIDEO_FORMAT_H265
                 }
 
@@ -247,15 +259,15 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                     gfeVersion,
                     rtspUrl,
                     serverCodecModeSupport,
-                    settings.width,
-                    settings.height,
-                    settings.fps,
-                    settings.bitrateKbps,
+                    reqWidth,
+                    reqHeight,
+                    reqFps,
+                    reqBitrate,
                     1024,
                     0,
                     MoonBridge.AUDIO_CONFIGURATION_STEREO.toInt(),
                     videoFormats,
-                    settings.fps * 100,
+                    reqFps * 100,
                     riAesKey,
                     riAesIv,
                     0,
@@ -371,6 +383,50 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 audioSink?.stop()
                 audioSink = null
             }
+        }
+    }
+
+    /** Drops video decode units on the client without allocating MediaCodec (Sunshine Controller-Only). */
+    private fun createNoOpVideoRenderer(): VideoDecoderRenderer {
+        return object : VideoDecoderRenderer() {
+            override fun setup(format: Int, width: Int, height: Int, redrawRate: Int): Int {
+                Log.i(TAG, "Controller-Only: video decoder disabled (client drops frames, 0 MediaCodec)")
+                return 0
+            }
+            override fun start() {}
+            override fun stop() {}
+            override fun submitDecodeUnit(
+                decodeUnitData: ByteArray,
+                decodeUnitLength: Int,
+                decodeUnitType: Int,
+                frameNumber: Int,
+                frameType: Int,
+                frameHostProcessingLatency: Char,
+                receiveTimeUs: Long,
+                enqueueTimeUs: Long,
+            ): Int = MoonBridge.DR_OK
+            override fun cleanup() {}
+            override fun getCapabilities(): Int = 0
+            override fun setHdrMode(enabled: Boolean, hdrMetadata: ByteArray?) {}
+        }
+    }
+
+    /** Drops decoded audio on the client without allocating AudioTrack (audio stays on PC speakers). */
+    private fun createNoOpAudioRenderer(): AudioRenderer {
+        return object : AudioRenderer {
+            override fun setup(
+                audioConfiguration: MoonBridge.AudioConfiguration,
+                sampleRate: Int,
+                samplesPerFrame: Int,
+            ): Int {
+                StreamDiagnostics.audioTrackInfo = "disabled (controller-only)"
+                Log.i(TAG, "Controller-Only: AudioTrack disabled (audio stays on PC)")
+                return 0
+            }
+            override fun start() {}
+            override fun stop() {}
+            override fun playDecodedAudio(audioData: ShortArray) {}
+            override fun cleanup() {}
         }
     }
 
