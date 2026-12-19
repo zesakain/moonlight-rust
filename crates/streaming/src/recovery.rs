@@ -9,14 +9,15 @@
 //! - Caps auto-reconnect to 3 bounded exponential-backoff attempts (1.5s, 3.0s, 5.0s).
 
 /// Maximum duration (ms) to hold a live session in `Recovering` during a spike/stall
-/// before escalating to an explicit socket reconnect.
-pub const RECOVERY_GRACE_WINDOW_MS: u64 = 12_000;
+/// before escalating to an explicit socket reconnect (tightened for faster recovery
+/// while remaining safe against transient RTT spikes).
+pub const RECOVERY_GRACE_WINDOW_MS: u64 = 9_000;
 
 /// Maximum automatic reconnect attempts on transient socket/ENet disconnects.
 pub const MAX_RECONNECT_ATTEMPTS: u32 = 3;
 
-/// Exponential backoff delays (ms) for reconnect attempts 1..=3.
-pub const RECONNECT_BACKOFF_MS: [u64; 3] = [1_500, 3_000, 5_000];
+/// Tight exponential backoff delays (ms) for reconnect attempts 1..=3.
+pub const RECONNECT_BACKOFF_MS: [u64; 3] = [1_000, 2_000, 4_000];
 
 /// `moonlight-common-c` `ML_ERROR_*` constants that indicate permanent termination
 /// rather than a transient network interruption.
@@ -136,8 +137,8 @@ impl StreamRecoveryPolicy {
 
         let severe_spike = rtt_ms.is_some_and(|r| r >= 400)
             || jitter_ms.is_some_and(|j| j >= 80)
-            || frame_stall_ms >= 2_500
-            || (poor && frame_stall_ms >= 1_500);
+            || frame_stall_ms >= 1_800
+            || (poor && frame_stall_ms >= 1_000);
 
         let stabilized = !poor
             && frame_stall_ms < 800
@@ -261,7 +262,7 @@ mod tests {
             policy.on_connection_terminated(-1),
             RecoveryAction::ReconnectWithBackoff {
                 attempt: 1,
-                delay_ms: 1_500
+                delay_ms: 1_000
             }
         );
         let mut policy = StreamRecoveryPolicy::from_snapshot(policy.snapshot());
@@ -269,14 +270,14 @@ mod tests {
             policy.on_connection_terminated(-100),
             RecoveryAction::ReconnectWithBackoff {
                 attempt: 2,
-                delay_ms: 3_000
+                delay_ms: 2_000
             }
         );
         assert_eq!(
             policy.on_connection_terminated(110), // ETIMEDOUT
             RecoveryAction::ReconnectWithBackoff {
                 attempt: 3,
-                delay_ms: 5_000
+                delay_ms: 4_000
             }
         );
         // 4th failure exhausts retry budget -> Terminate
@@ -292,7 +293,7 @@ mod tests {
             recovered.on_connection_terminated(-1),
             RecoveryAction::ReconnectWithBackoff {
                 attempt: 1,
-                delay_ms: 1_500
+                delay_ms: 1_000
             }
         );
         recovered.on_connected();
@@ -321,18 +322,42 @@ mod tests {
     fn blackout_exceeding_grace_window_escalates_to_bounded_reconnect() {
         let mut policy = StreamRecoveryPolicy::default();
         let mut escalated = false;
-        for sec in 1..=14u64 {
+        for sec in 1..=12u64 {
             let action = policy.observe_health(1_000, None, None, sec * 1_000, true);
             if let RecoveryAction::ReconnectWithBackoff { attempt, delay_ms } = action {
                 assert_eq!(attempt, 1);
-                assert_eq!(delay_ms, 1_500);
+                assert_eq!(delay_ms, 1_000);
                 escalated = true;
                 break;
             }
         }
         assert!(
             escalated,
-            "blackout >12s should escalate to bounded reconnect"
+            "blackout >9s should escalate to bounded reconnect"
         );
+    }
+
+    #[test]
+    fn short_stall_recovers_immediately_with_flush_and_resync_without_disconnect() {
+        let mut policy = StreamRecoveryPolicy::default();
+        assert_eq!(
+            policy.observe_health(500, Some(30), Some(4), 16, false),
+            RecoveryAction::None
+        );
+
+        // Short 1.9s stall triggers Recovering quickly (below old 2.5s delay).
+        assert_eq!(
+            policy.observe_health(500, Some(45), Some(8), 1_900, false),
+            RecoveryAction::HoldRecovering
+        );
+        assert_eq!(policy.state(), RecoveryState::Recovering);
+
+        // Packets resume cleanly -> single FlushAndResync -> back to Healthy with zero disconnect.
+        assert_eq!(
+            policy.observe_health(500, Some(32), Some(5), 33, false),
+            RecoveryAction::FlushAndResync
+        );
+        assert_eq!(policy.state(), RecoveryState::Healthy);
+        assert_eq!(policy.reconnect_attempts(), 0);
     }
 }

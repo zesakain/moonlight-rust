@@ -998,4 +998,41 @@ mod tests {
         assert!(matches!(batch[0], ControllerOnlyPayload::Gamepad { .. }));
         assert!(state.latest_gamepad.is_none());
     }
+
+    #[test]
+    fn button_press_stays_instant_during_recovering_throttle() {
+        let server = UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
+        server
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set read timeout");
+        let addr = server.local_addr().unwrap();
+
+        let session = ControllerOnlySession::connect(addr, "instant-btn-secret-2026", 0xBEEF_0001)
+            .expect("connect session");
+        // Drain initial heartbeat.
+        let mut buf = [0u8; 2048];
+        let _ = server.recv_from(&mut buf);
+
+        // Force degraded + Throttled (~45 Hz) mode.
+        session.set_degraded(true);
+        session.set_rtt_ratio(2.5);
+        assert_eq!(session.stats().current_tick_hz, 45);
+
+        // Send a button press and measure delivery latency — must NOT block behind tick sleep.
+        let t0 = Instant::now();
+        assert!(session.enqueue(ControllerOnlyPayload::Key {
+            vk: 0x20,
+            down: true,
+            modifiers: moonlight_core::ModifierFlags::empty(),
+        }));
+        let (n, _) = server
+            .recv_from(&mut buf)
+            .expect("button packet must arrive promptly");
+        let elapsed = t0.elapsed();
+        assert!(n > 0);
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "discrete button took {elapsed:?} while throttled"
+        );
+    }
 }
