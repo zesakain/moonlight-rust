@@ -3,13 +3,55 @@
 //! All `unsafe` raw pointer conversions are isolated here with null/zero handle checks.
 
 use jni::JNIEnv;
-use jni::objects::{JClass, JString};
-use jni::sys::{jbyte, jbyteArray, jfloat, jint, jlong, jshort, jstring};
+use jni::objects::{JClass, JIntArray, JString};
+use jni::sys::{jboolean, jbyte, jbyteArray, jfloat, jint, jlong, jshort, jstring};
 use moonlight_controller_editor_core::EditorSession;
 use moonlight_controller_profile::{ControllerProfile, presets};
 use moonlight_virtual_controller::VirtualControllerRuntime;
 
 use crate::events_to_json_string;
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeVideoQueueLimit(
+    _env: JNIEnv,
+    _class: JClass,
+    fps: jint,
+) -> jint {
+    moonlight_streaming::latency::video_queue_limit(fps.max(0) as u32) as jint
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeObserveCongestion(
+    env: JNIEnv,
+    _class: JClass,
+    state: JIntArray,
+    active_kbps: jint,
+    ceiling_kbps: jint,
+    rtt_ms: jint,
+    poor: jboolean,
+) -> jint {
+    if env.get_array_length(&state).ok() != Some(4) {
+        return 0;
+    }
+    let mut snapshot = [0; 4];
+    if env.get_int_array_region(&state, 0, &mut snapshot).is_err() {
+        return 0;
+    }
+    let mut observer = moonlight_streaming::latency::CongestionObserver::from_snapshot(snapshot);
+    let recommendation = observer.observe(
+        active_kbps.max(0) as u32,
+        ceiling_kbps.max(0) as u32,
+        u32::try_from(rtt_ms).ok(),
+        poor != 0,
+    );
+    if env
+        .set_int_array_region(&state, 0, &observer.snapshot())
+        .is_err()
+    {
+        return 0;
+    }
+    recommendation.unwrap_or(0) as jint
+}
 
 fn to_jstring(env: &JNIEnv, s: &str) -> jstring {
     env.new_string(s)

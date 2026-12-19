@@ -1,0 +1,175 @@
+//! Low-latency playback policy shared by platform renderers.
+//!
+//! A decoder backlog is not a network jitter buffer: dependent encoded frames
+//! must not be discarded individually. The caller should request a decoder
+//! refresh when the queue exceeds this limit, letting the depacketizer discard
+//! obsolete dependencies and resume at a keyframe.
+
+/// Maximum pending encoded frames before requesting recovery on a dependent
+/// picture. Allow a small burst, targeting roughly 150 ms of queued video.
+/// Zero/invalid rates disable early recovery until negotiation succeeds.
+pub fn video_queue_limit(fps: u32) -> u32 {
+    if fps == 0 {
+        return 0;
+    }
+    (fps.saturating_mul(150) / 1000).max(3)
+}
+
+/// Session-local congestion observer. The compatibility protocol negotiates a
+/// fixed bitrate, so recommendations apply to the NEXT connection only.
+/// Observe every three seconds while connected. A stable high WAN RTT alone is
+/// not congestion; look for loss or sustained inflation relative to this path.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CongestionObserver {
+    baseline_rtt_ms: u32,
+    bad_windows: u32,
+    good_windows: u32,
+    recommendation: u32,
+}
+
+impl CongestionObserver {
+    /// Compact snapshot for a platform adapter; no native handles or allocation.
+    pub fn from_snapshot(values: [i32; 4]) -> Self {
+        Self {
+            baseline_rtt_ms: values[0].clamp(0, 60_000) as u32,
+            bad_windows: values[1].clamp(0, 3) as u32,
+            good_windows: values[2].clamp(0, 10) as u32,
+            recommendation: values[3].clamp(0, 150_000) as u32,
+        }
+    }
+
+    pub fn snapshot(self) -> [i32; 4] {
+        [
+            self.baseline_rtt_ms as i32,
+            self.bad_windows as i32,
+            self.good_windows as i32,
+            self.recommendation as i32,
+        ]
+    }
+
+    /// Returns a changed recommendation, bounded by the user's configured cap.
+    /// Do not repeatedly reduce a fixed active stream: a new connection must
+    /// actually test the lower rate before reducing it again.
+    pub fn observe(
+        &mut self,
+        active_kbps: u32,
+        ceiling_kbps: u32,
+        rtt_ms: Option<u32>,
+        poor: bool,
+    ) -> Option<u32> {
+        let ceiling = ceiling_kbps.clamp(500, 150_000);
+        let active = active_kbps.clamp(500, ceiling);
+        let rtt = rtt_ms.filter(|&rtt| (1..=60_000).contains(&rtt));
+        if let Some(rtt) = rtt
+            && (self.baseline_rtt_ms == 0 || rtt < self.baseline_rtt_ms)
+        {
+            self.baseline_rtt_ms = rtt;
+        }
+        let inflated =
+            rtt.is_some_and(|rtt| rtt > self.baseline_rtt_ms + 30.max(self.baseline_rtt_ms / 2));
+        if poor || inflated {
+            self.bad_windows = (self.bad_windows + 1).min(3);
+            self.good_windows = 0;
+        } else if rtt.is_some() {
+            self.bad_windows = 0;
+            self.good_windows = (self.good_windows + 1).min(10);
+        } else {
+            // Missing telemetry is not evidence of healthy bandwidth.
+            self.bad_windows = 0;
+            self.good_windows = 0;
+        }
+
+        let candidate = if self.bad_windows >= 3 {
+            (active * 70 / 100).max(500)
+        } else if self.good_windows >= 10
+            && active < ceiling
+            && (self.recommendation == 0 || self.recommendation >= active)
+        {
+            (active + (active / 10).max(250)).min(ceiling)
+        } else {
+            return None;
+        };
+        let previous = if self.recommendation == 0 {
+            active
+        } else {
+            self.recommendation
+        };
+        if candidate == previous {
+            return None;
+        }
+        self.recommendation = candidate;
+        Some(candidate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_budget_scales_with_negotiated_fps() {
+        assert_eq!(video_queue_limit(30), 4);
+        assert_eq!(video_queue_limit(60), 9);
+        assert_eq!(video_queue_limit(120), 18);
+    }
+
+    #[test]
+    fn invalid_rate_and_small_bursts() {
+        assert_eq!(video_queue_limit(0), 0);
+        assert_eq!(video_queue_limit(10), 3);
+        assert!(video_queue_limit(u32::MAX) > 0);
+    }
+
+    #[test]
+    fn sustained_congestion_recommends_one_reduction_per_connection() {
+        let mut observer = CongestionObserver::default();
+        assert_eq!(observer.observe(5_000, 5_000, Some(35), false), None);
+        assert_eq!(observer.observe(5_000, 5_000, Some(100), false), None);
+        assert_eq!(observer.observe(5_000, 5_000, Some(105), false), None);
+        assert_eq!(
+            observer.observe(5_000, 5_000, Some(110), false),
+            Some(3_500)
+        );
+        for _ in 0..20 {
+            assert_eq!(observer.observe(5_000, 5_000, Some(110), true), None);
+        }
+        for _ in 0..20 {
+            assert_eq!(observer.observe(5_000, 5_000, Some(35), false), None);
+        }
+    }
+
+    #[test]
+    fn stable_long_distance_path_and_recovery_are_not_over_throttled() {
+        let mut observer = CongestionObserver::default();
+        for _ in 0..9 {
+            assert_eq!(observer.observe(2_000, 3_000, Some(140), false), None);
+        }
+        assert_eq!(
+            observer.observe(2_000, 3_000, Some(140), false),
+            Some(2_250)
+        );
+        let mut observer = CongestionObserver::from_snapshot(observer.snapshot());
+        for _ in 0..2 {
+            assert_eq!(observer.observe(2_000, 3_000, Some(140), true), None);
+        }
+        assert_eq!(observer.observe(2_000, 3_000, Some(140), true), Some(1_400));
+    }
+
+    #[test]
+    fn burst_loss_missing_telemetry_and_floor() {
+        let mut observer = CongestionObserver::default();
+        for _ in 0..20 {
+            assert_eq!(observer.observe(750, 3_000, None, false), None);
+        }
+        assert_eq!(observer.observe(750, 3_000, None, true), None);
+        assert_eq!(observer.observe(750, 3_000, Some(50), false), None);
+        for _ in 0..2 {
+            assert_eq!(observer.observe(750, 3_000, None, true), None);
+        }
+        assert_eq!(observer.observe(750, 3_000, None, true), Some(525));
+        let mut floor = CongestionObserver::default();
+        for _ in 0..4 {
+            assert_eq!(floor.observe(500, 500, None, true), None);
+        }
+    }
+}

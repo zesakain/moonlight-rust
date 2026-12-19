@@ -1,6 +1,6 @@
 # Progress Log — Moonlight Rust
 
-Last updated: 2026-12-18
+Last updated: 2026-12-19
 
 ## Status Legend
 - **Implemented**: Code written, compiled, and unit-tested (or verified on-device).
@@ -28,6 +28,8 @@ Last updated: 2026-12-18
 | Compose UI, AGSL & Custom Canvas | Implemented | Lunar Design System (Dark/OLED/Light), AGSL glass shaders (API 33+ with fallback), `VirtualControllerCanvas`, top-left orb HUD, persistent drag/resize editor, live Remote Desktop, synced Controller-Only, Server/Client audio toggle, verified Streaming Settings, and legacy host actions. |
 | Zero-Java Migration (ADR-0003) | Implemented | **0 `.java` files remaining** (all 111 legacy `.java` files deleted). 100% Rust core (`crates/*`, `host/*`) + thin Kotlin Android shell (`MoonlightComposeActivity.kt`, `StreamingActivity.kt`, `MoonBridge.kt`, `MediaCodecVideoSink.kt`, `AudioTrackSink.kt`, `SettingsRepository.kt`, `HostManager.kt`, `HostRepository.kt`). |
 | Android APK & On-Device Verification | Implemented | Local Gradle build (`assembleNonRootDebug`, AGP 9.5.3, NDK 29.0.14206865) verified on physical `arm64-v8a` device (`2207117BPG`) with live Sunshine host (`ELERA`) and active Rust JNI engine. |
+| Low-bandwidth playback | Partially Implemented | Rust computes a frame-rate-based decoder backlog limit (~150 ms, minimum 3 frames); JNI adapter requests common-c's decoder refresh for excessive dependent-frame backlog. Android independently drains MediaCodec output and avoids copying JNI frame bytes. Settings offer 360p/0.75, 480p/1.5 and 720p/3 Mbps presets at 30 FPS. The Rust congestion observer samples three-second windows, learns a lower next-session bitrate after sustained loss/RTT inflation and cautiously increases it following stable windows. Recommendations are scoped to host/configuration, expire after 24 hours and never exceed the selected bitrate. Common-c still negotiates a fixed active bitrate; no automatic disconnect or in-session bitrate change. All 63 Rust workspace tests, formatting, Clippy and ARM64 library build pass. Debug APK built from an isolated Gradle copy using the unchanged cached C libraries and freshly built Rust ARM64 library; APK signature and both new JNI symbols verified. Full native NDK rebuild blocked by local sandbox path/access constraints. Wireless ADB to `100.65.97.86:5555` failed (Windows socket error 10013); install, weak-network and end-to-end measurements pending. |
+| Rust RTP resilience | Experimental | Generic RTP parser validates extensions and padding, rejects duplicate/late sequence numbers through wraparound, bounds frame assembly to 32 MiB and drops incomplete frames on loss. Regression tests pass; the existing live Sunshine/Apollo transport remains common-c until GameStream-specific FEC, encryption, RTP headers and control-channel interoperability are verified. |
 
 ## Milestone Log
 

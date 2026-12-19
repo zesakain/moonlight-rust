@@ -3,6 +3,8 @@ package com.limelight.ui
 import android.content.pm.ActivityInfo
 import android.media.MediaFormat
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.KeyEvent
 import android.view.Surface
@@ -30,6 +32,7 @@ import com.limelight.platform.InputProtocolConstants
 import com.limelight.platform.MediaCodecVideoSink
 import com.limelight.platform.NativeMoonBridgeInputSink
 import com.limelight.platform.SettingsRepository
+import com.limelight.rust.RustBridge
 import com.limelight.ui.controller.LiveInputDispatcher
 import com.limelight.ui.controller.LiveStreamOverlayHost
 import com.limelight.ui.host.HostRepository
@@ -57,6 +60,8 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var audioSink: AudioTrackSink? = null
     private val streamStarted = AtomicBoolean(false)
     private val streamStopped = AtomicBoolean(false)
+    private val congestionHandler = Handler(Looper.getMainLooper())
+    private var congestionMonitor: Runnable? = null
     @Volatile
     private var connected = false
 
@@ -181,11 +186,13 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         val isControllerOnly = operatingMode == LiveStreamOverlayHost.MODE_CONTROLLER_ONLY
         StreamDiagnostics.reset()
         StreamDiagnostics.transition("STARTING", "$appName @ $hostAddress mode=$operatingMode")
-        val settings = SettingsRepository(this).readStreamConfig()
+        val settingsRepo = SettingsRepository(this)
+        val settings = settingsRepo.readStreamConfig()
+        val bandwidthKey = "$hostAddress:$httpPort:$httpsPort"
         val reqWidth = if (isControllerOnly) 640 else settings.width
         val reqHeight = if (isControllerOnly) 360 else settings.height
         val reqFps = if (isControllerOnly) 30 else settings.fps
-        val reqBitrate = if (isControllerOnly) 500 else settings.bitrateKbps
+        val reqBitrate = if (isControllerOnly) 500 else settingsRepo.learnedBitrate(bandwidthKey, settings)
         val reqPlayAudioOnHost = if (isControllerOnly) true else settings.playAudioOnHost
 
         AudioMuteState.clientAudioMuted = reqPlayAudioOnHost
@@ -241,7 +248,11 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
 
                 val videoRenderer = if (isControllerOnly) createNoOpVideoRenderer() else createVideoRenderer(surface)
                 val audioRenderer = if (isControllerOnly) createNoOpAudioRenderer() else createAudioRenderer()
-                val listener = createConnectionListener()
+                val listener = createConnectionListener {
+                    if (!isControllerOnly && settings.adaptiveBitrate) {
+                        startCongestionMonitor(settingsRepo, bandwidthKey, settings, reqBitrate)
+                    }
+                }
 
                 MoonBridge.setupBridge(videoRenderer, audioRenderer, listener)
 
@@ -331,7 +342,17 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private fun createVideoRenderer(surface: Surface): VideoDecoderRenderer {
         return object : VideoDecoderRenderer() {
+            private var queueLimit = 0
+
             override fun setup(format: Int, width: Int, height: Int, redrawRate: Int): Int {
+                // Rust owns the queue budget. Older native libraries retain common-c's
+                // built-in overflow recovery instead of crashing on a missing symbol.
+                queueLimit = try {
+                    RustBridge.nativeVideoQueueLimit(redrawRate)
+                } catch (_: UnsatisfiedLinkError) {
+                    Log.w(TAG, "Rust latency policy unavailable; using native queue overflow recovery")
+                    0
+                }
                 val (mime, codecLabel) = when {
                     (format and MoonBridge.VIDEO_FORMAT_H265_MAIN10) != 0 -> MediaFormat.MIMETYPE_VIDEO_HEVC to "HEVC 10-bit"
                     (format and MoonBridge.VIDEO_FORMAT_MASK_H265) != 0 -> MediaFormat.MIMETYPE_VIDEO_HEVC to "HEVC"
@@ -348,7 +369,7 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                     hdr = (format and (MoonBridge.VIDEO_FORMAT_H265_MAIN10 or MoonBridge.VIDEO_FORMAT_AV1_MAIN10)) != 0,
                 )
                 return try {
-                    videoSink = MediaCodecVideoSink(mime, width, height, surface).also { it.start() }
+                    videoSink = MediaCodecVideoSink(mime, width, height, surface, redrawRate).also { it.start() }
                     0
                 } catch (e: Exception) {
                     Log.e(TAG, "MediaCodecVideoSink setup failed", e)
@@ -375,20 +396,23 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
             ): Int {
                 val isCodecConfig = decodeUnitType != 0
                 val isKey = !isCodecConfig && frameType == MoonBridge.FRAME_TYPE_IDR
-                val slice = if (decodeUnitLength == decodeUnitData.size) {
-                    decodeUnitData
-                } else {
-                    decodeUnitData.copyOf(decodeUnitLength)
+                // A large native decode queue means we are playing old frames. Drop the
+                // dependent compressed frames through common-c's IDR recovery path rather
+                // than skipping arbitrary P-frames and corrupting the reference chain.
+                if (!isCodecConfig && !isKey && queueLimit > 0 && MoonBridge.getPendingVideoFrames() > queueLimit) {
+                    StreamDiagnostics.inc(Counter.VIDEO_QUEUE_RECOVERIES)
+                    StreamDiagnostics.idrRequests++
+                    return MoonBridge.DR_NEED_IDR
                 }
                 val t0 = android.os.SystemClock.elapsedRealtimeNanos()
-                val ok = videoSink?.submitAccessUnit(slice, receiveTimeUs, isKey, isCodecConfig) ?: true
+                val ok = videoSink?.submitAccessUnit(decodeUnitData, decodeUnitLength, receiveTimeUs, isKey, isCodecConfig) ?: true
                 if (!ok) {
                     StreamDiagnostics.idrRequests++
                     return MoonBridge.DR_NEED_IDR
                 }
                 if (!isCodecConfig) {
                     val elapsedMs = (android.os.SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
-                    StreamDiagnostics.recordVideoFrame(elapsedMs)
+                    StreamDiagnostics.recordVideoSubmission(elapsedMs)
                 }
                 return MoonBridge.DR_OK
             }
@@ -492,7 +516,7 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun createConnectionListener(): NvConnectionListener {
+    private fun createConnectionListener(onConnected: () -> Unit): NvConnectionListener {
         return object : NvConnectionListener {
             override fun stageStarting(stage: String) {
                 StreamDiagnostics.transition("STAGE_START", stage)
@@ -527,6 +551,9 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                     )
                 }
                 Log.i(TAG, "StreamingActivity connected ($appName @ $hostAddress)")
+                runOnUiThread {
+                    if (connected && !streamStopped.get()) onConnected()
+                }
             }
 
             override fun connectionTerminated(errorCode: Int) {
@@ -562,12 +589,48 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun startCongestionMonitor(
+        settingsRepo: SettingsRepository,
+        bandwidthKey: String,
+        settings: SettingsRepository.StreamConfig,
+        activeKbps: Int,
+    ) {
+        congestionMonitor?.let { congestionHandler.removeCallbacks(it) }
+        val state = IntArray(4)
+        val monitor = object : Runnable {
+            override fun run() {
+                if (!connected || streamStopped.get()) return
+                val packed = MoonBridge.getEstimatedRttInfo()
+                val rtt = if (packed < 0L) -1 else (packed ushr 32).toInt()
+                val recommendation = try {
+                    RustBridge.nativeObserveCongestion(
+                        state, activeKbps, settings.bitrateKbps, rtt, StreamDiagnostics.connectionPoor,
+                    )
+                } catch (_: UnsatisfiedLinkError) {
+                    Log.w(TAG, "Rust congestion observer unavailable")
+                    return
+                }
+                if (recommendation > 0) {
+                    settingsRepo.saveLearnedBitrate(bandwidthKey, settings, recommendation)
+                    StreamDiagnostics.nextBitrateKbps = recommendation
+                    Log.i(TAG, "Rust congestion policy: next bitrate ${recommendation}kbps (active=${activeKbps}kbps)")
+                }
+                congestionHandler.postDelayed(this, 3000L)
+            }
+        }
+        congestionMonitor = monitor
+        congestionHandler.postDelayed(monitor, 3000L)
+    }
+
     private fun stopStream() {
         if (!streamStopped.compareAndSet(false, true)) return
+        congestionMonitor?.let { congestionHandler.removeCallbacks(it) }
+        congestionMonitor = null
+        // Release through the still-connected input sink before shutting down.
+        inputDispatcher?.releaseAll()
         connected = false
         StreamDiagnostics.transition("STOPPING")
         StreamDiagnostics.dumpToLogcat("stopStream")
-        inputDispatcher?.releaseAll()
         inputDispatcher?.destroy()
         Thread {
             try {

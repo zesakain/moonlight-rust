@@ -433,20 +433,21 @@ fun SettingsScreen(
     val settingsRepo = remember(context) { SettingsRepository(context) }
     var bitrateKbps by remember {
         mutableStateOf(
-            settingsRepo.readStreamConfig().bitrateKbps.coerceIn(1000, 150000)
+            settingsRepo.readStreamConfig().bitrateKbps.coerceIn(500, 150000)
         )
     }
     var videoFormat by remember { mutableStateOf(prefs.getString("video_format", "auto") ?: "auto") }
     var enableHdr by remember { mutableStateOf(prefs.getBoolean("checkbox_enable_hdr", false)) }
     var perfOverlay by remember { mutableStateOf(prefs.getBoolean("checkbox_enable_perf_overlay", false)) }
+    var adaptiveBitrate by remember { mutableStateOf(prefs.getBoolean("adaptive_bitrate", true)) }
     var activeSummary by remember {
         val cfg = settingsRepo.readStreamConfig()
-        mutableStateOf("${cfg.width}×${cfg.height} @ ${cfg.fps} FPS · ${cfg.bitrateKbps / 1000} Mbps · ${cfg.videoCodec.uppercase()}")
+        mutableStateOf("${cfg.width}×${cfg.height} @ ${cfg.fps} FPS · ${cfg.bitrateKbps / 1000f} Mbps · ${cfg.videoCodec.uppercase()}")
     }
 
     fun refreshSummary() {
         val cfg = settingsRepo.readStreamConfig()
-        activeSummary = "${cfg.width}×${cfg.height} @ ${cfg.fps} FPS · ${cfg.bitrateKbps / 1000} Mbps · ${cfg.videoCodec.uppercase()}"
+        activeSummary = "${cfg.width}×${cfg.height} @ ${cfg.fps} FPS · ${cfg.bitrateKbps / 1000f} Mbps · ${cfg.videoCodec.uppercase()}"
     }
 
     LazyColumn(
@@ -488,12 +489,38 @@ fun SettingsScreen(
                     Text("Video & Streaming Quality", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
                     Text("Active: $activeSummary", style = MaterialTheme.typography.labelMedium, color = palette.lunarAccent)
 
+                    Text("Low-bandwidth presets (applies on next connection)", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        listOf(Triple("640x360", 750, "360p · 0.75 Mbps"), Triple("854x480", 1500, "480p · 1.5 Mbps"), Triple("1280x720", 3000, "720p · 3 Mbps")).forEach { (res, rate, label) ->
+                            FilterChip(
+                                selected = resolution == res && fps == "30" && bitrateKbps == rate && !enableHdr,
+                                onClick = {
+                                    resolution = res
+                                    fps = "30"
+                                    bitrateKbps = rate
+                                    enableHdr = false
+                                    perfOverlay = true
+                                    prefs.edit()
+                                        .putString("list_resolution", res)
+                                        .putString("list_fps", "30")
+                                        .putBoolean("checkbox_unlock_fps", false)
+                                        .putInt("seekbar_bitrate_kbps", rate)
+                                        .putBoolean("checkbox_enable_hdr", false)
+                                        .putBoolean("checkbox_enable_perf_overlay", true)
+                                        .apply()
+                                    refreshSummary()
+                                },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+
                     Text("Resolution", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                     ) {
-                        listOf("1280x720" to "720p", "1920x1080" to "1080p", "2560x1440" to "1440p", "3840x2160" to "4K", nativeRes to "Native").forEach { (value, label) ->
+                        listOf("640x360" to "360p", "854x480" to "480p", "1280x720" to "720p", "1920x1080" to "1080p", "2560x1440" to "1440p", "3840x2160" to "4K", nativeRes to "Native").forEach { (value, label) ->
                             FilterChip(
                                 selected = resolution == value,
                                 onClick = {
@@ -527,15 +554,15 @@ fun SettingsScreen(
                         }
                     }
 
-                    Text("Video Bitrate: ${bitrateKbps / 1000} Mbps (1–150 Mbps)", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                    Text("Video Bitrate: ${bitrateKbps / 1000f} Mbps (0.5-150 Mbps)", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
                     Slider(
                         value = bitrateKbps.toFloat(),
                         onValueChange = {
-                            bitrateKbps = ((it.toInt() / 1000) * 1000).coerceIn(1000, 150000)
+                            bitrateKbps = ((it.toInt() / 250) * 250).coerceIn(500, 150000)
                             prefs.edit().putInt("seekbar_bitrate_kbps", bitrateKbps).commit()
                             refreshSummary()
                         },
-                        valueRange = 1000f..150000f,
+                        valueRange = 500f..150000f,
                     )
 
                     Text("Video Codec", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
@@ -561,27 +588,33 @@ fun SettingsScreen(
                         prefs.edit().putBoolean("checkbox_enable_hdr", it).commit()
                         refreshSummary()
                     }
-                    SettingToggleRow("Performance Overlay", "Show live FPS, decode latency & packet loss", perfOverlay) {
+                    SettingToggleRow("Performance Overlay", "Show rendered FPS, network RTT, decoder queue & IDR requests", perfOverlay) {
                         perfOverlay = it
                         prefs.edit().putBoolean("checkbox_enable_perf_overlay", it).commit()
                         refreshSummary()
+                    }
+                    SettingToggleRow("Adaptive bitrate", "Learn from sustained congestion; adjust the next connection, up to your selected bitrate.", adaptiveBitrate) {
+                        adaptiveBitrate = it
+                        settingsRepo.setAdaptiveBitrate(it)
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = false,
                             onClick = {
-                                resolution = "1920x1080"
+                                resolution = "1280x720"
                                 fps = "60"
-                                bitrateKbps = 20000
+                                bitrateKbps = 5000
                                 videoFormat = "auto"
                                 enableHdr = false
                                 perfOverlay = false
+                                adaptiveBitrate = true
+                                settingsRepo.setAdaptiveBitrate(true, reset = true)
                                 prefs.edit()
-                                    .putString("list_resolution", "1920x1080")
+                                    .putString("list_resolution", "1280x720")
                                     .putString("list_fps", "60")
                                     .putBoolean("checkbox_unlock_fps", false)
-                                    .putInt("seekbar_bitrate_kbps", 20000)
+                                    .putInt("seekbar_bitrate_kbps", 5000)
                                     .putString("video_format", "auto")
                                     .putBoolean("checkbox_enable_hdr", false)
                                     .putBoolean("checkbox_enable_perf_overlay", false)

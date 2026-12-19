@@ -40,5 +40,7 @@
 - Android Gradle/NDK integration (`cargo-ndk` / CMake) and Kotlin/Java UI for Mode Selector, Custom Controller Editor, and Remote Desktop Touchpad.
 
 ## Phase 6: Streaming Core Migration & Stabilization
+- Rust congestion observation and reconnect-time bitrate adaptation [Partially Implemented]; introduce a verified host-supported live rate-control interface before enabling in-session bitrate changes.
+- Harden experimental Rust RTP reassembly for packet loss, duplicates, sequence wraparound, bounded memory and malformed payloads [Implemented in generic RTP prototype; GameStream-specific integration pending].
 - Migrate RTSP/ENet/control stream into Rust (`crates/protocol`, `crates/transport`, `crates/streaming`).
 - Performance benchmarking, security audit, and reproducible APK builds.

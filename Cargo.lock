@@ -321,6 +321,7 @@ dependencies = [
  "moonlight-core",
  "moonlight-input-engine",
  "moonlight-protocol",
+ "moonlight-streaming",
  "moonlight-transport",
  "moonlight-virtual-controller",
  "serde",
