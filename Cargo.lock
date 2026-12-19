@@ -409,6 +409,7 @@ dependencies = [
  "aes",
  "chacha20poly1305",
  "hex",
+ "moonlight-core",
  "moonlight-protocol",
  "rcgen",
  "rsa",
