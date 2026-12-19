@@ -88,6 +88,8 @@ impl HostInputInjector for LoggingInjector {
 #[cfg(target_os = "windows")]
 mod win32_injector {
     use super::*;
+    use moonlight_core::GamepadButtons;
+    use vigem_client::{Client, TargetId, XButtons, XGamepad, Xbox360Wired};
 
     const INPUT_MOUSE: u32 = 0;
     const INPUT_KEYBOARD: u32 = 1;
@@ -140,9 +142,41 @@ mod win32_injector {
         fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
     }
 
-    pub struct Win32Injector;
+    pub struct Win32Injector {
+        gamepad: Option<Xbox360Wired<Client>>,
+    }
 
     impl Win32Injector {
+        pub fn new() -> Self {
+            let gamepad = match Client::connect() {
+                Ok(client) => {
+                    let mut target = Xbox360Wired::new(client, TargetId::XBOX360_WIRED);
+                    match target.plugin() {
+                        Ok(()) => {
+                            let _ = target.wait_ready();
+                            println!(
+                                "[vigem] Plugged in virtual Xbox 360 Controller via ViGEmBus (XInput ready)"
+                            );
+                            Some(target)
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[vigem] Failed to plug in virtual Xbox 360 controller: {err:?}"
+                            );
+                            None
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[vigem] ViGEmBus not available ({err:?}); keyboard/mouse only. Install ViGEmBus for virtual Xbox 360 controller."
+                    );
+                    None
+                }
+            };
+            Self { gamepad }
+        }
+
         fn send(input: Input) {
             // SAFETY: `input` is a properly initialized Win32 `INPUT` struct.
             unsafe {
@@ -244,6 +278,56 @@ mod win32_injector {
                 });
             }
         }
+
+        fn gamepad_state(
+            &mut self,
+            buttons: u32,
+            left_trigger: u8,
+            right_trigger: u8,
+            left_stick_x: i16,
+            left_stick_y: i16,
+            right_stick_x: i16,
+            right_stick_y: i16,
+        ) {
+            let Some(target) = self.gamepad.as_mut() else {
+                return;
+            };
+            let mut xbuttons = 0u16;
+            let map: [(u32, u16); 15] = [
+                (GamepadButtons::UP.bits(), XButtons::UP),
+                (GamepadButtons::DOWN.bits(), XButtons::DOWN),
+                (GamepadButtons::LEFT.bits(), XButtons::LEFT),
+                (GamepadButtons::RIGHT.bits(), XButtons::RIGHT),
+                (GamepadButtons::START.bits(), XButtons::START),
+                (GamepadButtons::BACK.bits(), XButtons::BACK),
+                (GamepadButtons::LEFT_STICK.bits(), XButtons::LTHUMB),
+                (GamepadButtons::RIGHT_STICK.bits(), XButtons::RTHUMB),
+                (GamepadButtons::LEFT_BUMPER.bits(), XButtons::LB),
+                (GamepadButtons::RIGHT_BUMPER.bits(), XButtons::RB),
+                (GamepadButtons::SPECIAL.bits(), XButtons::GUIDE),
+                (GamepadButtons::A.bits(), XButtons::A),
+                (GamepadButtons::B.bits(), XButtons::B),
+                (GamepadButtons::X.bits(), XButtons::X),
+                (GamepadButtons::Y.bits(), XButtons::Y),
+            ];
+            for (bit, xbtn) in map {
+                if buttons & bit != 0 {
+                    xbuttons |= xbtn;
+                }
+            }
+            let state = XGamepad {
+                buttons: XButtons(xbuttons),
+                left_trigger,
+                right_trigger,
+                thumb_lx: left_stick_x,
+                thumb_ly: left_stick_y,
+                thumb_rx: right_stick_x,
+                thumb_ry: right_stick_y,
+            };
+            if let Err(err) = target.update(&state) {
+                eprintln!("[vigem] update failed: {err:?}");
+            }
+        }
     }
 }
 
@@ -288,7 +372,7 @@ fn main() {
     let mut injector: Box<dyn HostInputInjector> = {
         #[cfg(target_os = "windows")]
         if !dry_run {
-            Box::new(win32_injector::Win32Injector)
+            Box::new(win32_injector::Win32Injector::new())
         } else {
             Box::new(LoggingInjector)
         }
