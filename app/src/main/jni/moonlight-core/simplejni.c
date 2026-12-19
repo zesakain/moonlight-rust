@@ -12,26 +12,45 @@
 #include "controller_type.h"
 #include "controller_list.h"
 
+/* Runtime diagnostics counters (read via MoonBridge.getNativeDiagnostics). */
+volatile long long gDiagInputCalls = 0;
+volatile long long gDiagInputAccepted = 0;
+volatile long long gDiagInputRejected = 0;
+volatile long long gDiagAudioDecoded = 0;
+volatile long long gDiagAudioDecodeFailures = 0;
+volatile long long gDiagAudioPcmCallbacks = 0;
+volatile long long gDiagAudioLastFrameBytes = 0;
+
+static void DiagInput(int ret) {
+    __atomic_fetch_add(&gDiagInputCalls, 1, __ATOMIC_RELAXED);
+    if (ret == 0) {
+        __atomic_fetch_add(&gDiagInputAccepted, 1, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&gDiagInputRejected, 1, __ATOMIC_RELAXED);
+        __android_log_print(ANDROID_LOG_WARN, "MoonlightDiag", "native input rejected (LiSend* returned %d: no active connection or queue full)", ret);
+    }
+}
+
 JNIEXPORT void JNICALL
 Java_com_limelight_nvstream_jni_MoonBridge_sendMouseMove(JNIEnv *env, jclass clazz, jshort deltaX, jshort deltaY) {
-    LiSendMouseMoveEvent(deltaX, deltaY);
+    DiagInput(LiSendMouseMoveEvent(deltaX, deltaY));
 }
 
 JNIEXPORT void JNICALL
 Java_com_limelight_nvstream_jni_MoonBridge_sendMousePosition(JNIEnv *env, jclass clazz,
         jshort x, jshort y, jshort referenceWidth, jshort referenceHeight) {
-    LiSendMousePositionEvent(x, y, referenceWidth, referenceHeight);
+    DiagInput(LiSendMousePositionEvent(x, y, referenceWidth, referenceHeight));
 }
 
 JNIEXPORT void JNICALL
 Java_com_limelight_nvstream_jni_MoonBridge_sendMouseMoveAsMousePosition(JNIEnv *env, jclass clazz,
         jshort deltaX, jshort deltaY, jshort referenceWidth, jshort referenceHeight) {
-    LiSendMouseMoveAsMousePositionEvent(deltaX, deltaY, referenceWidth, referenceHeight);
+    DiagInput(LiSendMouseMoveAsMousePositionEvent(deltaX, deltaY, referenceWidth, referenceHeight));
 }
 
 JNIEXPORT void JNICALL
 Java_com_limelight_nvstream_jni_MoonBridge_sendMouseButton(JNIEnv *env, jclass clazz, jbyte buttonEvent, jbyte mouseButton) {
-    LiSendMouseButtonEvent(buttonEvent, mouseButton);
+    DiagInput(LiSendMouseButtonEvent(buttonEvent, mouseButton));
 }
 
 JNIEXPORT void JNICALL
@@ -40,8 +59,8 @@ Java_com_limelight_nvstream_jni_MoonBridge_sendMultiControllerInput(JNIEnv *env,
                                                            jbyte leftTrigger, jbyte rightTrigger,
                                                            jshort leftStickX, jshort leftStickY,
                                                            jshort rightStickX, jshort rightStickY) {
-    LiSendMultiControllerEvent(controllerNumber, activeGamepadMask, buttonFlags,
-        leftTrigger, rightTrigger, leftStickX, leftStickY, rightStickX, rightStickY);
+    DiagInput(LiSendMultiControllerEvent(controllerNumber, activeGamepadMask, buttonFlags,
+        leftTrigger, rightTrigger, leftStickX, leftStickY, rightStickX, rightStickY));
 }
 
 JNIEXPORT jint JNICALL
@@ -101,23 +120,23 @@ Java_com_limelight_nvstream_jni_MoonBridge_sendControllerBatteryEvent(JNIEnv *en
 
 JNIEXPORT void JNICALL
 Java_com_limelight_nvstream_jni_MoonBridge_sendKeyboardInput(JNIEnv *env, jclass clazz, jshort keyCode, jbyte keyAction, jbyte modifiers, jbyte flags) {
-    LiSendKeyboardEvent2(keyCode, keyAction, modifiers, flags);
+    DiagInput(LiSendKeyboardEvent2(keyCode, keyAction, modifiers, flags));
 }
 
 JNIEXPORT void JNICALL
 Java_com_limelight_nvstream_jni_MoonBridge_sendMouseHighResScroll(JNIEnv *env, jclass clazz, jshort scrollAmount) {
-    LiSendHighResScrollEvent(scrollAmount);
+    DiagInput(LiSendHighResScrollEvent(scrollAmount));
 }
 
 JNIEXPORT void JNICALL
 Java_com_limelight_nvstream_jni_MoonBridge_sendMouseHighResHScroll(JNIEnv *env, jclass clazz, jshort scrollAmount) {
-    LiSendHighResHScrollEvent(scrollAmount);
+    DiagInput(LiSendHighResHScrollEvent(scrollAmount));
 }
 
 JNIEXPORT void JNICALL
 Java_com_limelight_nvstream_jni_MoonBridge_sendUtf8Text(JNIEnv *env, jclass clazz, jstring text) {
     const char* utf8Text = (*env)->GetStringUTFChars(env, text, NULL);
-    LiSendUtf8TextEvent(utf8Text, strlen(utf8Text));
+    DiagInput(LiSendUtf8TextEvent(utf8Text, strlen(utf8Text)));
     (*env)->ReleaseStringUTFChars(env, text, utf8Text);
 }
 
@@ -582,4 +601,20 @@ Java_com_limelight_nvstream_jni_MoonBridge_nextPairingStep(JNIEnv *env, jclass c
     }
 
     return (*env)->NewObject(env, stepResultClass, stepResultCtor, (jint)status, reqObj);
+}
+JNIEXPORT jlongArray JNICALL
+Java_com_limelight_nvstream_jni_MoonBridge_getNativeDiagnostics(JNIEnv *env, jclass clazz) {
+    jlong vals[7];
+    vals[0] = __atomic_load_n(&gDiagInputCalls, __ATOMIC_RELAXED);
+    vals[1] = __atomic_load_n(&gDiagInputAccepted, __ATOMIC_RELAXED);
+    vals[2] = __atomic_load_n(&gDiagInputRejected, __ATOMIC_RELAXED);
+    vals[3] = __atomic_load_n(&gDiagAudioDecoded, __ATOMIC_RELAXED);
+    vals[4] = __atomic_load_n(&gDiagAudioDecodeFailures, __ATOMIC_RELAXED);
+    vals[5] = __atomic_load_n(&gDiagAudioPcmCallbacks, __ATOMIC_RELAXED);
+    vals[6] = __atomic_load_n(&gDiagAudioLastFrameBytes, __ATOMIC_RELAXED);
+    jlongArray out = (*env)->NewLongArray(env, 7);
+    if (out != NULL) {
+        (*env)->SetLongArrayRegion(env, out, 0, 7, vals);
+    }
+    return out;
 }
