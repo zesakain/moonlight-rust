@@ -77,10 +77,19 @@ interface StreamInputSink {
  * Every call is counted in [StreamDiagnostics]; exceptions are logged, never swallowed silently.
  */
 object NativeMoonBridgeInputSink : StreamInputSink {
-    private inline fun jni(name: String, block: () -> Unit) {
+    // Conservative wire size estimates (payload + encryption + ENet/UDP/IP headers).
+    private const val WIRE_BYTES_KEYBOARD = 64
+    private const val WIRE_BYTES_MOUSE_MOVE = 56
+    private const val WIRE_BYTES_MOUSE_POS = 68
+    private const val WIRE_BYTES_MOUSE_BTN = 56
+    private const val WIRE_BYTES_CONTROLLER = 96
+    private const val WIRE_BYTES_UTF8_BASE = 48
+
+    private inline fun jni(name: String, estimatedWireBytes: Int, block: () -> Unit) {
         StreamDiagnostics.inc(StreamDiagnostics.Counter.JNI_INPUT_CALLS)
         try {
             block()
+            StreamDiagnostics.recordInputPacketSent(estimatedWireBytes)
         } catch (t: Throwable) {
             StreamDiagnostics.inc(StreamDiagnostics.Counter.JNI_INPUT_ERRORS)
             StreamDiagnostics.warnRateLimited("jni_$name", "JNI $name failed: ${t.javaClass.simpleName}: ${t.message}")
@@ -88,25 +97,25 @@ object NativeMoonBridgeInputSink : StreamInputSink {
     }
 
     override fun sendKeyboardInput(keyCode: Short, keyAction: Byte, modifiers: Byte, flags: Byte) =
-        jni("sendKeyboardInput") { MoonBridge.sendKeyboardInput(keyCode, keyAction, modifiers, flags) }
+        jni("sendKeyboardInput", WIRE_BYTES_KEYBOARD) { MoonBridge.sendKeyboardInput(keyCode, keyAction, modifiers, flags) }
 
     override fun sendMouseMove(deltaX: Short, deltaY: Short) =
-        jni("sendMouseMove") { MoonBridge.sendMouseMove(deltaX, deltaY) }
+        jni("sendMouseMove", WIRE_BYTES_MOUSE_MOVE) { MoonBridge.sendMouseMove(deltaX, deltaY) }
 
     override fun sendMousePosition(x: Short, y: Short, referenceWidth: Short, referenceHeight: Short) =
-        jni("sendMousePosition") { MoonBridge.sendMousePosition(x, y, referenceWidth, referenceHeight) }
+        jni("sendMousePosition", WIRE_BYTES_MOUSE_POS) { MoonBridge.sendMousePosition(x, y, referenceWidth, referenceHeight) }
 
     override fun sendMouseButtonDown(mouseButton: Byte) =
-        jni("sendMouseButton") { MoonBridge.sendMouseButton(InputProtocolConstants.MOUSE_PRESS, mouseButton) }
+        jni("sendMouseButton", WIRE_BYTES_MOUSE_BTN) { MoonBridge.sendMouseButton(InputProtocolConstants.MOUSE_PRESS, mouseButton) }
 
     override fun sendMouseButtonUp(mouseButton: Byte) =
-        jni("sendMouseButton") { MoonBridge.sendMouseButton(InputProtocolConstants.MOUSE_RELEASE, mouseButton) }
+        jni("sendMouseButton", WIRE_BYTES_MOUSE_BTN) { MoonBridge.sendMouseButton(InputProtocolConstants.MOUSE_RELEASE, mouseButton) }
 
     override fun sendMouseHighResScroll(scrollAmount: Short) =
-        jni("sendMouseHighResScroll") { MoonBridge.sendMouseHighResScroll(scrollAmount) }
+        jni("sendMouseHighResScroll", WIRE_BYTES_MOUSE_MOVE) { MoonBridge.sendMouseHighResScroll(scrollAmount) }
 
     override fun sendMouseHighResHScroll(scrollAmount: Short) =
-        jni("sendMouseHighResHScroll") { MoonBridge.sendMouseHighResHScroll(scrollAmount) }
+        jni("sendMouseHighResHScroll", WIRE_BYTES_MOUSE_MOVE) { MoonBridge.sendMouseHighResHScroll(scrollAmount) }
 
     override fun sendControllerInput(
         controllerNumber: Short,
@@ -118,7 +127,7 @@ object NativeMoonBridgeInputSink : StreamInputSink {
         leftStickY: Short,
         rightStickX: Short,
         rightStickY: Short,
-    ) = jni("sendMultiControllerInput") {
+    ) = jni("sendMultiControllerInput", WIRE_BYTES_CONTROLLER) {
         MoonBridge.sendMultiControllerInput(
             controllerNumber,
             activeGamepadMask,
@@ -132,5 +141,8 @@ object NativeMoonBridgeInputSink : StreamInputSink {
         )
     }
 
-    override fun sendUtf8Text(text: String) = jni("sendUtf8Text") { MoonBridge.sendUtf8Text(text) }
+    override fun sendUtf8Text(text: String) =
+        jni("sendUtf8Text", WIRE_BYTES_UTF8_BASE + text.toByteArray(Charsets.UTF_8).size) {
+            MoonBridge.sendUtf8Text(text)
+        }
 }

@@ -6,6 +6,66 @@ import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.atomic.AtomicLong
 
 /**
+ * Thread-safe rolling-window meter computing input `Kbps` and `PPS` from actual
+ * transmitted packets without resetting mid-window or dropping to 0 on reads.
+ */
+class InputBandwidthMeter(private val windowMs: Long = 500L) {
+    data class Sample(val kbps: Int, val pps: Int)
+
+    private var windowStartMs = 0L
+    private var windowBytes = 0L
+    private var windowPackets = 0L
+    private var lastSample = Sample(0, 0)
+
+    @Synchronized
+    fun record(wireBytes: Int, nowMs: Long): Sample? {
+        if (wireBytes <= 0) return null
+        if (windowStartMs == 0L) {
+            windowStartMs = nowMs
+        }
+        windowBytes += wireBytes.toLong()
+        windowPackets += 1L
+        return rollIfDueLocked(nowMs)
+    }
+
+    /** Returns a sample only when a window rolls, avoiding premature 0 resets mid-window. */
+    @Synchronized
+    fun snapshotIfRolled(nowMs: Long): Sample? {
+        if (windowStartMs == 0L) return null
+        return rollIfDueLocked(nowMs)
+    }
+
+    /** Returns the latest completed sample (rolling if due) for direct callers and unit tests. */
+    @Synchronized
+    fun snapshot(nowMs: Long): Sample {
+        if (windowStartMs != 0L) {
+            rollIfDueLocked(nowMs)
+        }
+        return lastSample
+    }
+
+    @Synchronized
+    fun reset() {
+        windowStartMs = 0L
+        windowBytes = 0L
+        windowPackets = 0L
+        lastSample = Sample(0, 0)
+    }
+
+    private fun rollIfDueLocked(nowMs: Long): Sample? {
+        val elapsedMs = nowMs - windowStartMs
+        if (elapsedMs < windowMs || elapsedMs <= 0L) return null
+        val kbps = ((windowBytes * 8_000L) / (elapsedMs * 1_000L)).toInt().coerceAtLeast(0)
+        val pps = ((windowPackets * 1_000L) / elapsedMs).toInt().coerceAtLeast(0)
+        lastSample = Sample(kbps, pps)
+        windowStartMs = nowMs
+        windowBytes = 0L
+        windowPackets = 0L
+        return lastSample
+    }
+}
+
+/**
  * Structured runtime diagnostics for the streaming session (input + audio + lifecycle).
  *
  * Every pipeline stage increments its own counter so a silent drop can be located without a
@@ -72,6 +132,7 @@ object StreamDiagnostics {
     @Volatile var liveFps: Int = 0
     @Volatile var lastSubmitMs: Float = 0f
     // Separate standalone input channel telemetry (never mixed with video target bitrate).
+    private val inputMeter = InputBandwidthMeter(windowMs = 500L)
     @Volatile var inputKbps: Int = 0
     @Volatile var inputPeakKbps: Int = 0
     @Volatile var inputPps: Int = 0
@@ -109,6 +170,25 @@ object StreamDiagnostics {
         inputKbps = kbps.coerceAtLeast(0)
         inputPps = pps.coerceAtLeast(0)
         if (inputKbps > inputPeakKbps) inputPeakKbps = inputKbps
+    }
+
+    /** Records an actual input packet sent over the active transport (Stream or Controller-Only). */
+    fun recordInputPacketSent(wireBytes: Int) {
+        val nowMs = try {
+            android.os.SystemClock.elapsedRealtime()
+        } catch (_: Throwable) {
+            System.nanoTime() / 1_000_000L
+        }
+        val rolled = inputMeter.record(wireBytes, nowMs)
+        if (rolled != null) {
+            recordInputBandwidth(rolled.kbps, rolled.pps)
+        } else if (inputKbps == 0 && inputPps == 0 && wireBytes > 0) {
+            // Immediate first-window feedback so overlay never lags at 0 on initial bursts.
+            recordInputBandwidth(
+                kbps = ((wireBytes * 8L) / 500L).toInt().coerceAtLeast(1),
+                pps = 2,
+            )
+        }
     }
 
     fun recordBbrEstimate(rtProp: Int, ratio: Float) {
@@ -177,6 +257,10 @@ object StreamDiagnostics {
             val nextFmt = if (nextBitrateKbps < 1000) "${nextBitrateKbps}k" else "${"%.2f".format(nextBitrateKbps / 1000f)}M"
             " · Next: $nextFmt"
         } else ""
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        inputMeter.snapshotIfRolled(nowMs)?.let { rolled ->
+            recordInputBandwidth(rolled.kbps, rolled.pps)
+        }
         val inputPart = "In: ${inputKbps}k (${inputPps}pps)"
         val bbrPart = if (rtPropMs > 0) " (min ${rtPropMs}ms ×${"%.2f".format(rttRatio)})" else ""
         return "$resPart · $fpsPart · $videoCodecName$hdrTag$survTag$netTag$recTag\n" +
@@ -208,6 +292,7 @@ object StreamDiagnostics {
         idrRequests = 0
         liveFps = 0
         lastSubmitMs = 0f
+        inputMeter.reset()
         inputKbps = 0
         inputPeakKbps = 0
         inputPps = 0

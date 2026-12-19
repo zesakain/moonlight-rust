@@ -205,9 +205,8 @@ class CoalescingInputSink(
         windowPackets++
         val elapsedMs = now - windowStartMs
         if (elapsedMs >= 500L) {
-            val kbps = ((windowBytes * 8_000L) / (elapsedMs * 1_000L)).toInt()
-            val pps = ((windowPackets * 1_000L) / elapsedMs).toInt()
-            StreamDiagnostics.recordInputBandwidth(kbps, pps)
+            // StreamDiagnostics input Kbps/PPS is recorded directly by NativeMoonBridgeInputSink
+            // so both Stream mode and Controller-Only mode share one non-duplicated counter.
             windowStartMs = now
             windowBytes = 0L
             windowPackets = 0L
