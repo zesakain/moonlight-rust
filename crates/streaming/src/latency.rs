@@ -91,8 +91,13 @@ impl CongestionObserver {
             self.good_windows = 0;
         }
 
+        let severe_high_bitrate = active > 30_000 && (poor || rtt.is_some_and(|r| r >= 150));
         let candidate = if self.bad_windows >= 3 {
-            (active * 70 / 100).max(500)
+            if severe_high_bitrate {
+                (active / 2).max(15_000)
+            } else {
+                (active * 70 / 100).max(500)
+            }
         } else if self.good_windows >= 10
             && active < ceiling
             && (self.recommendation == 0 || self.recommendation >= active)

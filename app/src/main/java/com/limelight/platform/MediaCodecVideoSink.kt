@@ -67,6 +67,8 @@ class MediaCodecVideoSink(
                 }
                 if (Build.VERSION.SDK_INT >= 23) {
                     format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    // Run hardware decoder at maximum clock so large >30 Mbps frames do not queue up.
+                    format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
                 }
             }
             decoder.configure(format, surface, null, 0)
@@ -130,7 +132,6 @@ class MediaCodecVideoSink(
                 val decoder = codec ?: return true
                 try {
                     if (outputFailed) return recoverLocked("output failed")
-                    drainOutputs(decoder)
                     val now = SystemClock.elapsedRealtime()
                     // A network gap is not a decoder hang.
                     if (lastPictureSubmitMs != 0L && now - lastPictureSubmitMs > 1_000) {
@@ -160,10 +161,12 @@ class MediaCodecVideoSink(
                             consecutiveTimeouts = 0
                             lastPictureSubmitMs = SystemClock.elapsedRealtime()
                             if (lastProgressMs == 0L) lastProgressMs = lastPictureSubmitMs
+                            drainOutputs(decoder)
                         }
-                        drainOutputs(decoder)
                         return true
                     }
+                    // No input buffer free: drain outputs once to free buffers before waiting.
+                    drainOutputs(decoder)
                     if (SystemClock.elapsedRealtime() >= deadline) {
                         StreamDiagnostics.warnRateLimited("video_input_timeout", "Decoder input buffer wait expired")
                         if (++consecutiveTimeouts >= 3) return recoverLocked("repeated input buffer timeouts")
