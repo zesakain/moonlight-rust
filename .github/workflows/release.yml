@@ -135,9 +135,13 @@ jobs:
           cargo test --workspace
 
       - name: Cross-compile Rust JNI libraries (arm64-v8a & armeabi-v7a)
-        env:
-          NDK_BIN: ${{ env.ANDROID_HOME }}/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin
         run: |
+          ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_BIN="${ANDROID_SDK}/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Using NDK_BIN=${NDK_BIN}"
+          test -x "${NDK_BIN}/aarch64-linux-android21-clang"
+          test -x "${NDK_BIN}/armv7a-linux-androideabi21-clang"
+
           export CC_aarch64_linux_android="${NDK_BIN}/aarch64-linux-android21-clang"
           export AR_aarch64_linux_android="${NDK_BIN}/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_BIN}/aarch64-linux-android21-clang"
@@ -161,15 +165,16 @@ jobs:
         run: |
           mkdir -p dist-android
           VER="${{ needs.meta.outputs.version }}"
+          SHA="${{ needs.meta.outputs.short_sha }}"
 
           DEBUG_APK="$(find app/build/outputs/apk/nonRoot/debug -maxdepth 1 -name '*.apk' | head -n 1)"
           if [ -n "$DEBUG_APK" ] && [ -f "$DEBUG_APK" ]; then
-            cp "$DEBUG_APK" "dist-android/moonlight-rust-${VER}-debug.apk"
+            cp "$DEBUG_APK" "dist-android/moonlight-rust-${VER}-${SHA}-debug.apk"
           fi
 
           REL_APK="$(find app/build/outputs/apk/nonRoot/release -maxdepth 1 -name '*.apk' | head -n 1)"
           if [ -n "$REL_APK" ] && [ -f "$REL_APK" ]; then
-            cp "$REL_APK" "dist-android/moonlight-rust-${VER}-release-unsigned.apk"
+            cp "$REL_APK" "dist-android/moonlight-rust-${VER}-${SHA}-release-unsigned.apk"
           fi
 
           ls -lh dist-android/
@@ -209,7 +214,7 @@ jobs:
         run: |
           cargo build -p moonlight-controller-host --release
           New-Item -ItemType Directory -Force dist-windows | Out-Null
-          Copy-Item target\release\moonlight-controller-host.exe "dist-windows\moonlight-controller-host-${{ needs.meta.outputs.version }}-windows-x64.exe"
+          Copy-Item target\release\moonlight-controller-host.exe "dist-windows\moonlight-controller-host-${{ needs.meta.outputs.version }}-${{ needs.meta.outputs.short_sha }}-windows-x64.exe"
           Get-ChildItem dist-windows
 
       - name: Upload Windows companion artifact

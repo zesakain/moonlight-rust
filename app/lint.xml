@@ -3,4 +3,6 @@
     <issue id="InvalidPackage">
         <ignore path="**/bcpkix-jdk15on-*.jar"/>
     </issue>
+    <!-- Legacy unused XML layouts from pre-Zero-Java migration -->
+    <issue id="MissingClass" severity="warning" />
 </lint>
