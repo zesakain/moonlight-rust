@@ -30,6 +30,7 @@ object RustBridge {
     external fun nativePointerMove(handle: Long, pointerId: Int, x: Float, y: Float, refW: Short, refH: Short): String
     external fun nativePointerUp(handle: Long, pointerId: Int, x: Float, y: Float, refW: Short, refH: Short): String
     external fun nativeReleaseAll(handle: Long, refW: Short, refH: Short): String
+    external fun nativeSetViewport(handle: Long, width: Float, height: Float)
 
     external fun nativePresetProfileJson(presetId: String): String
     external fun nativeCreateEditor(profileJson: String): Long

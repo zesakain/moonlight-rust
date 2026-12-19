@@ -120,8 +120,13 @@ fun LiveRemoteDesktopOverlay(
         c?.sendMouseButtonUp(InputProtocolConstants.MOUSE_MIDDLE)
     }
 
+    fun dropWarn() {
+        com.limelight.platform.StreamDiagnostics.inc(com.limelight.platform.StreamDiagnostics.Counter.SINK_UNAVAILABLE_DROPS)
+        com.limelight.platform.StreamDiagnostics.warnRateLimited("rd_sink_null", "RemoteDesktop input DROPPED: sink unavailable (state=${com.limelight.platform.StreamDiagnostics.sessionState})")
+    }
+
     fun sendShortcut(vararg vks: Int) {
-        val c = connProvider() ?: return
+        val c = connProvider() ?: run { dropWarn(); return }
         for (vk in vks) {
             c.sendKeyboardInput((0x8000 or vk).toShort(), InputProtocolConstants.KEY_DOWN, currentMods(), 0)
         }
@@ -152,7 +157,7 @@ fun LiveRemoteDesktopOverlay(
                                     connProvider()?.sendMouseButtonUp(InputProtocolConstants.MOUSE_LEFT)
                                 },
                                 onDoubleTap = {
-                                    val c = connProvider() ?: return@detectTapGestures
+                                    val c = connProvider() ?: run { dropWarn(); return@detectTapGestures }
                                     c.sendMouseButtonDown(InputProtocolConstants.MOUSE_LEFT)
                                     c.sendMouseButtonUp(InputProtocolConstants.MOUSE_LEFT)
                                     c.sendMouseButtonDown(InputProtocolConstants.MOUSE_LEFT)
@@ -172,7 +177,7 @@ fun LiveRemoteDesktopOverlay(
                                 val dy = (dragAmount.y * sensitivity).roundToInt()
                                     .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
                                 if (dx.toInt() != 0 || dy.toInt() != 0) {
-                                    connProvider()?.sendMouseMove(dx, dy)
+                                    connProvider()?.sendMouseMove(dx, dy) ?: dropWarn()
                                 }
                             }
                         },
