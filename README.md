@@ -30,7 +30,7 @@ It preserves full interoperability with [Sunshine](https://github.com/LizardByte
 - **Remote Desktop Mode** — Fullscreen precision relative touchpad, dedicated Left/Middle/Right click buttons, vertical scroll controls, modifier keys (`Ctrl`, `Shift`, `Alt`, `Win`), quick shortcuts (`Esc`, `Alt+Tab`, `Copy`, `Paste`), adjustable pointer sensitivity, and software keyboard invocation.
 - **Controller-Only Mode** — Landscape wireless virtual controller built for long sessions with `ControllerPowerGuard` (`PARTIAL_WAKE_LOCK` + `WIFI_MODE_FULL_LOW_LATENCY`), non-blocking latest-state input coalescing (`CoalescingInputSink` / Rust `ControllerOnlySession`), bounded discrete queues, and automatic UDP socket rebind:
   - **Direct Sunshine No-Decode Mode (Default — zero extra server):** Connects directly to your paired Sunshine host with client-side no-op video/audio renderers (0 `MediaCodec`, 0 `AudioTrack`, minimal `640×360 @ 30fps / 500 kbps` keepalive, audio stays on PC speakers) and full Sunshine built-in ViGEm Xbox 360 virtual controller support.
-  - **Standalone Companion Host (`host/moonlight-controller-host`):** Optional Rust UDP host service using authenticated **ChaCha20-Poly1305** encryption, monotonic replay protection (`ReplayGuard`), automatic 1s heartbeats, timeout input-release, and Win32 `SendInput` injection with zero video or audio packets.
+  - **Standalone Companion Host (`host/moonlight-controller-host`):** Optional Rust UDP host service using authenticated **ChaCha20-Poly1305** encryption, monotonic replay protection (`ReplayGuard`), automatic 1s heartbeats, and timeout input-release with zero video or audio packets. Supports **Linux** (`/dev/uinput` virtual **Xbox 360 Controller** `"Microsoft X-Box 360 pad"`, `045e:028e`, distributed as a static `musl` binary for all distros) and **Windows** (`SendInput` keyboard/mouse injection).
 
 ---
 
@@ -79,7 +79,70 @@ moonlight-rust/
 | [rust.yml](.github/workflows/rust.yml) | Push / PR | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace` |
 | [ci.yml](.github/workflows/ci.yml) | Push / PR | Full Gradle Android build & lint |
 | [nightly-release.yml](.github/workflows/nightly-release.yml) | Push to `master`, daily 18:00 UTC, manual | Rust workspace tests + cross-compiled Rust JNI (`arm64-v8a` & `armeabi-v7a`) + Nightly APK + SHA-256 |
-| [release.yml](.github/workflows/release.yml) | Git tag `v*` or manual `workflow_dispatch` | Full Rust checks + Android Rust JNI (`arm64-v8a` & `armeabi-v7a`) + Android APK (release/debug) + Windows `moonlight-controller-host.exe` + dynamic changelog & SHA-256 GitHub Release |
+| [release.yml](.github/workflows/release.yml) | Git tag `v*` or manual `workflow_dispatch` | Full Rust checks + Android Rust JNI (`arm64-v8a` & `armeabi-v7a`) + Android APK + Windows `moonlight-controller-host.exe` + static Linux `musl` companion host (`.tar.gz`) + dynamic changelog & SHA-256 GitHub Release |
+
+---
+
+## Running the Companion Host (Controller-Only Mode)
+
+The optional standalone companion host receives encrypted, replay-protected input packets over UDP port `48099` with **zero video or audio traffic**. Download the prebuilt binary for your OS from the [Releases](https://github.com/zesakain/moonlight-rust/releases) page (or build it locally below).
+
+### CLI Flags
+
+| Flag | Required | Default | Description |
+| --- | --- | --- | --- |
+| `--secret <secret>` | Yes | — | Shared pairing secret (minimum 8 characters; refuses to start unauthenticated). |
+| `--bind <ip:port>` | No | `0.0.0.0:48099` | UDP bind address and port. |
+| `--dry-run` | No | off | Verify decryption and log incoming events to stdout without creating a virtual device or injecting input. |
+
+### Linux (All Distros — Static `musl` Binary + Virtual Xbox 360 Controller)
+
+The Linux release binary is statically linked with `musl` (zero glibc dependencies, runs on Ubuntu, Debian, Fedora, Arch, Alpine, NixOS, SteamOS, etc.) and creates a virtual **Microsoft X-Box 360 pad** (`045e:028e`) via `/dev/uinput`.
+
+1. **Extract the archive:**
+   ```bash
+   tar -xzf moonlight-controller-host-*-linux-x64-static.tar.gz
+   chmod +x moonlight-controller-host-*-linux-x64-static
+   ```
+2. **Enable `/dev/uinput` and grant access** (one-time setup):
+   ```bash
+   sudo modprobe uinput
+   # Option A: add your user to the `input` group (re-login required)
+   sudo usermod -aG input "$USER"
+   # Optional udev rule so `/dev/uinput` stays writable by group `input` after reboot:
+   echo 'KERNEL=="uinput", MODE="0660", GROUP="input"' | sudo tee /etc/udev/rules.d/99-moonlight-uinput.rules
+   sudo udevadm control --reload-rules && sudo udevadm trigger
+   ```
+   *(Or simply launch the binary with `sudo` for quick testing.)*
+3. **Allow UDP port `48099` in your firewall** (if enabled), e.g.:
+   ```bash
+   sudo ufw allow 48099/udp
+   ```
+4. **Start the host:**
+   ```bash
+   ./moonlight-controller-host-*-linux-x64-static --secret "my-strong-secret"
+   ```
+   You should see:
+   ```text
+   [uinput] Created virtual Xbox 360 Controller ("Microsoft X-Box 360 pad", 045e:028e)
+   Moonlight Rust Controller-Only Host listening on 0.0.0.0:48099 (ChaCha20-Poly1305 authenticated, no video/audio)
+   ```
+5. **Verify detection:** The virtual controller should immediately appear as `Microsoft X-Box 360 pad` in Steam, Proton/Wine, `evtest`, `jstest`, or `/proc/bus/input/devices`.
+
+### Windows (x64)
+
+1. Allow inbound **UDP port `48099`** in Windows Defender Firewall.
+2. Run the executable from PowerShell / Command Prompt:
+   ```powershell
+   .\moonlight-controller-host-*-windows-x64.exe --secret "my-strong-secret"
+   ```
+   - Keyboard, mouse movement, mouse buttons, and scroll events are injected via Win32 `SendInput`.
+   - For full virtual **Xbox 360 gamepad** emulation on Windows without extra setup, use the default **Direct Sunshine No-Decode Mode** in the Android app (Sunshine uses ViGEmBus directly).
+
+### Connecting from Moonlight Rust Android
+
+- Open **Controller-Only Mode** with the same host IP/Tailscale address, port (`48099`), and pairing secret.
+- All held keys, mouse buttons, and analog/gamepad states are automatically released after **3 seconds** of client inactivity or on `ReleaseAll`.
 
 ---
 
