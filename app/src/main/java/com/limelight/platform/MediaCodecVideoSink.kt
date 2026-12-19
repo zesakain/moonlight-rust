@@ -2,13 +2,14 @@ package com.limelight.platform
 
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.util.Log
 import android.view.Surface
 
 /**
- * Thin Kotlin hardware video decoder sink (`MediaCodec`) designed to consume
- * reassembled Annex-B access units from Rust `crates/streaming` (`UdpVideoReceiver`).
+ * Hardware video decoder sink (`MediaCodec`) fed by `MoonBridge.bridgeDrSubmitDecodeUnit`.
  *
- * Phase 5 replacement for legacy Java `MediaCodecDecoderRenderer.java`.
+ * Synchronizes [submitAccessUnit] and [stop] with a lock so `MoonBridge.stopConnection()` cannot
+ * stop/release the codec while the native video depacketizer thread is mid-`queueInputBuffer()`.
  */
 class MediaCodecVideoSink(
     private val mimeType: String,
@@ -16,15 +17,21 @@ class MediaCodecVideoSink(
     private val height: Int,
     private val surface: Surface,
 ) {
+    private val lock = Any()
+    @Volatile
+    private var stopped = false
     private var codec: MediaCodec? = null
     private val bufferInfo = MediaCodec.BufferInfo()
 
     fun start() {
-        val format = MediaFormat.createVideoFormat(mimeType, width, height)
-        val decoder = MediaCodec.createDecoderByType(mimeType)
-        decoder.configure(format, surface, null, 0)
-        decoder.start()
-        codec = decoder
+        synchronized(lock) {
+            stopped = false
+            val format = MediaFormat.createVideoFormat(mimeType, width, height)
+            val decoder = MediaCodec.createDecoderByType(mimeType)
+            decoder.configure(format, surface, null, 0)
+            decoder.start()
+            codec = decoder
+        }
     }
 
     fun submitAccessUnit(
@@ -33,24 +40,34 @@ class MediaCodecVideoSink(
         isKeyFrame: Boolean,
         isCodecConfig: Boolean = false,
     ) {
-        val decoder = codec ?: return
-        val inputIdx = decoder.dequeueInputBuffer(5_000L)
-        if (inputIdx >= 0) {
-            val inputBuf = decoder.getInputBuffer(inputIdx)
-            if (inputBuf != null) {
-                inputBuf.clear()
-                inputBuf.put(data)
-                var flags = 0
-                if (isCodecConfig) flags = flags or MediaCodec.BUFFER_FLAG_CODEC_CONFIG
-                if (isKeyFrame) flags = flags or MediaCodec.BUFFER_FLAG_KEY_FRAME
-                decoder.queueInputBuffer(inputIdx, 0, data.size, presentationTimeUs, flags)
+        if (stopped) return
+        synchronized(lock) {
+            val decoder = codec ?: return
+            if (stopped) return
+            try {
+                val inputIdx = decoder.dequeueInputBuffer(5_000L)
+                if (inputIdx >= 0) {
+                    val inputBuf = decoder.getInputBuffer(inputIdx)
+                    if (inputBuf != null) {
+                        inputBuf.clear()
+                        inputBuf.put(data)
+                        var flags = 0
+                        if (isCodecConfig) flags = flags or MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                        if (isKeyFrame) flags = flags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+                        decoder.queueInputBuffer(inputIdx, 0, data.size, presentationTimeUs, flags)
+                    }
+                }
+                drainOutputs(decoder)
+            } catch (e: IllegalStateException) {
+                if (!stopped) {
+                    Log.w(TAG, "MediaCodec submitAccessUnit failed: ${e.message}")
+                }
             }
         }
-        drainOutputs(decoder)
     }
 
     private fun drainOutputs(decoder: MediaCodec) {
-        while (true) {
+        while (!stopped) {
             val outIdx = decoder.dequeueOutputBuffer(bufferInfo, 0L)
             if (outIdx >= 0) {
                 decoder.releaseOutputBuffer(outIdx, true)
@@ -61,13 +78,23 @@ class MediaCodecVideoSink(
     }
 
     fun stop() {
-        codec?.run {
-            try {
-                stop()
-            } catch (_: Exception) {
+        stopped = true
+        synchronized(lock) {
+            codec?.run {
+                try {
+                    stop()
+                } catch (_: Exception) {
+                }
+                try {
+                    release()
+                } catch (_: Exception) {
+                }
             }
-            release()
+            codec = null
         }
-        codec = null
+    }
+
+    private companion object {
+        const val TAG = "MoonlightVideo"
     }
 }

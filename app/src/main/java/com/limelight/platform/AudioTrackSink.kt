@@ -30,6 +30,9 @@ class AudioTrackSink(
     @Volatile
     var muted: Boolean = false
 
+    private val lock = Any()
+    @Volatile
+    private var stopped: Boolean = false
     private var track: AudioTrack? = null
     private val audioManager = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private var focusRequest: AudioFocusRequest? = null
@@ -77,7 +80,10 @@ class AudioTrackSink(
 
         requestAudioFocus()
         audioTrack.play()
-        track = audioTrack
+        synchronized(lock) {
+            stopped = false
+            track = audioTrack
+        }
         StreamDiagnostics.audioTrackInfo =
             "rate=${sampleRateHz}Hz ch=$channelCount bufferBytes=${audioTrack.bufferSizeInFrames * channelCount * 2} " +
                 "minBuf=$minBuf frameSamples=$samplesPerFrame playState=${audioTrack.playState}"
@@ -107,53 +113,71 @@ class AudioTrackSink(
     /** Called on the native audio thread with one decoded interleaved 16-bit PCM frame. */
     fun writePcm(samples: ShortArray) {
         StreamDiagnostics.inc(Counter.AUDIO_PCM_CALLBACKS)
+        if (stopped) return
         if (muted || AudioMuteState.clientAudioMuted) {
             StreamDiagnostics.inc(Counter.AUDIO_MUTED_DROPS)
             return
         }
-        val t = track ?: run {
-            StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DISCARDED, samples.size.toLong())
-            return
-        }
-        StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DELIVERED, samples.size.toLong())
-        var offset = 0
-        var stalls = 0
-        while (offset < samples.size) {
-            val written = t.write(samples, offset, samples.size - offset, AudioTrack.WRITE_BLOCKING)
-            StreamDiagnostics.inc(Counter.AUDIO_TRACK_WRITES)
-            if (written < 0) {
-                StreamDiagnostics.inc(Counter.AUDIO_WRITE_ERRORS)
-                StreamDiagnostics.warnRateLimited("audio_write", "AudioTrack.write error code=$written")
-                StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DISCARDED, (samples.size - offset).toLong())
+        synchronized(lock) {
+            if (stopped) return
+            val t = track ?: run {
+                StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DISCARDED, samples.size.toLong())
                 return
             }
-            if (written == 0) {
-                if (++stalls > 4) {
-                    StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DISCARDED, (samples.size - offset).toLong())
-                    StreamDiagnostics.warnRateLimited("audio_stall", "AudioTrack accepted 0 samples repeatedly; dropping frame")
+            StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DELIVERED, samples.size.toLong())
+            var offset = 0
+            var stalls = 0
+            while (offset < samples.size && !stopped) {
+                val written = try {
+                    t.write(samples, offset, samples.size - offset, AudioTrack.WRITE_BLOCKING)
+                } catch (e: IllegalStateException) {
+                    if (!stopped) {
+                        StreamDiagnostics.inc(Counter.AUDIO_WRITE_ERRORS)
+                        StreamDiagnostics.warnRateLimited("audio_ise", "AudioTrack.write IllegalStateException: ${e.message}")
+                    }
                     return
                 }
-                continue
+                StreamDiagnostics.inc(Counter.AUDIO_TRACK_WRITES)
+                if (written < 0) {
+                    StreamDiagnostics.inc(Counter.AUDIO_WRITE_ERRORS)
+                    StreamDiagnostics.warnRateLimited("audio_write", "AudioTrack.write error code=$written")
+                    StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DISCARDED, (samples.size - offset).toLong())
+                    return
+                }
+                if (written == 0) {
+                    if (++stalls > 4) {
+                        StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DISCARDED, (samples.size - offset).toLong())
+                        StreamDiagnostics.warnRateLimited("audio_stall", "AudioTrack accepted 0 samples repeatedly; dropping frame")
+                        return
+                    }
+                    continue
+                }
+                if (written < samples.size - offset) StreamDiagnostics.inc(Counter.AUDIO_PARTIAL_WRITES)
+                StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_WRITTEN, written.toLong())
+                offset += written
             }
-            if (written < samples.size - offset) StreamDiagnostics.inc(Counter.AUDIO_PARTIAL_WRITES)
-            StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_WRITTEN, written.toLong())
-            offset += written
         }
     }
 
-    fun underruns(): Int = track?.underrunCount ?: 0
+    fun underruns(): Int = synchronized(lock) { track?.underrunCount ?: 0 }
 
     fun stop() {
-        track?.run {
-            Log.i(TAG, "AudioTrack stopping: underruns=$underrunCount")
-            try {
-                stop()
-            } catch (e: IllegalStateException) {
-                Log.w(TAG, "AudioTrack.stop failed", e)
+        stopped = true
+        synchronized(lock) {
+            track?.run {
+                Log.i(TAG, "AudioTrack stopping: underruns=$underrunCount")
+                try {
+                    stop()
+                } catch (e: IllegalStateException) {
+                    Log.w(TAG, "AudioTrack.stop failed", e)
+                }
+                try {
+                    release()
+                } catch (_: Exception) {
+                }
             }
-            release()
+            track = null
         }
-        track = null
         if (Build.VERSION.SDK_INT >= 26) {
             focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
         }

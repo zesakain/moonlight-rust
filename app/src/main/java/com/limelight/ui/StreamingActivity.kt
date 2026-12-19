@@ -131,6 +131,9 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         stopStream()
+        if (!isFinishing) {
+            finish()
+        }
     }
 
     override fun onPause() {
@@ -384,6 +387,10 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
 
             override fun connectionStarted() {
+                if (streamStopped.get()) {
+                    Log.w(TAG, "Ignoring late connectionStarted() after stopStream()")
+                    return
+                }
                 connected = true
                 StreamDiagnostics.transition("CONNECTED", "mode=$operatingMode")
                 if (operatingMode != LiveStreamOverlayHost.MODE_REMOTE_DESKTOP) {

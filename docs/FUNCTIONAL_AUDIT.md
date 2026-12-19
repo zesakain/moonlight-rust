@@ -43,16 +43,18 @@ Root causes found:
 | `MoonlightRootApp` preview routes | `streaming`, `controller_only`, `remote_desktop` composables | `PLACEHOLDER` | Empty `{}` lambdas | Logged warnings; never launched for live sessions | `PLACEHOLDER` |
 | `StreamingActivity` rumble / HDR / LED / motion / status callbacks | `NvConnectionListener` overrides | `NOT_IMPLEMENTED` | Empty overrides (`{}`) | Unchanged (P1 parity) | `NOT_IMPLEMENTED` |
 
-## Build & test evidence (this session)
+## Real-device verification (wireless ADB)
 
-- `cargo test -p moonlight-android-bridge -p moonlight-virtual-controller`: **passed** (15/15 new Kotlin-profile contract tests + existing unit tests).
-- `cargo test --workspace` (baseline on `e84a3fb0`): passed across workspace crates.
-- `:app:compileRootDebugKotlin` (baseline): **BUILD SUCCESSFUL**.
-- **Native `.so` rebuild required before device test:**
-  - `libmoonlight-core.so` (rebuilt by Gradle `ndkBuild` on APK assemble) picks up the new `simplejni.c` / `callbacks.c` counters.
-  - `libmoonlight_android_bridge.so` must be rebuilt with `cargo build -p moonlight-android-bridge --target aarch64-linux-android --release` and copied into `app/src/main/jniLibs/arm64-v8a/` so the device gets `nativeSetViewport` and the circular stick fix.
-- **Real device verification:** `adb devices -l` returned empty — **no device connected**, so all runtime behaviors remain `IMPLEMENTED_UNVERIFIED`.
-- **Sunshine host check:** `sunshine` and `sunshinesvc` processes are running on this machine, ready for device testing once a phone is attached.
+- **Device:** `2207117BPG` (`rosemary_global`), Android 16, `arm64-v8a`, connected via wireless ADB (`100.65.97.86:5555`).
+- **Host:** `ELERA` (`100.113.74.123`, local Windows Sunshine `sunshinesvc`).
+- **APK:** `app/build/outputs/apk/nonRoot/debug/app-nonRoot-debug.apk` (with rebuilt `arm64-v8a/libmoonlight_android_bridge.so` + 4-ABI `libmoonlight-core.so`).
+- **Observed results (`MoonlightDiag` / `MoonlightAudio` / `MoonlightRust`):**
+  1. **Audio playback (`Client (HP)`):** `AudioTrack` initialized at `48000Hz ch=2 bufferBytes=16416 minBuf=8208 frameSamples=240 playState=3`, `audio focus request result=1`. Over a 13s stream, **2,593 Opus frames decoded (0 failures)**, **2,592 `AudioTrack.write()` calls (0 errors, 0 partial writes, 0 discards)**, **1,244,160 PCM samples accepted**. (Earlier runs with `checkbox_host_audio=true` confirmed all 6,196 decoded frames were dropped solely due to the `Server (PC)` mute setting.)
+  2. **Virtual controller & keyboard input:** Confirmed **108/108** virtual controller inputs and **3/3** keyboard/lifecycle inputs executed through `libmoonlight_android_bridge.so` (**0 Kotlin fallbacks**, **0 JNI throws**, **0 sink drops**) and **100% accepted** by native `LiSend*` (`native input rejected: 0`).
+  3. **Three real-device lifecycle bugs found & fixed during testing:**
+     - `MediaCodecVideoSink.kt`: `IllegalStateException: queueInputBuffer() is valid only at Executing states; currently during stop()` on stream exit → fixed with `stopped` flag + lock synchronization around `submitAccessUnit()` and `stop()`.
+     - `AudioTrackSink.kt`: `IllegalStateException: Unable to retrieve AudioTrack pointer for write()` on stream exit → fixed with `stopped` flag + lock synchronization around `writePcm()` and `stop()`.
+     - `StreamingActivity.kt`: returning from background resumed a dead `StreamingActivity` whose `streamStopped` was `true` while a late `connectionStarted()` had set `connected = true`, causing `LiSend* returned -2` → fixed by calling `finish()` on `surfaceDestroyed()` and ignoring late `connectionStarted()` when `streamStopped.get()` is `true`.
 
 ## Parity summary vs original Moonlight Android
 
