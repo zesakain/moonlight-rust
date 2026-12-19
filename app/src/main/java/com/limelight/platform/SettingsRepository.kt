@@ -110,6 +110,7 @@ class SettingsRepository(context: Context) {
      */
     fun learnedLowBw1080pFps(host: String, config: StreamConfig): Int {
         if (!config.adaptiveBitrate ||
+            config.fps <= 30 ||
             config.bitrateKbps >= 10_000 ||
             config.width != 1920 ||
             config.height != 1080
@@ -123,7 +124,7 @@ class SettingsRepository(context: Context) {
     }
 
     fun saveLowBw1080pFps(host: String, config: StreamConfig, targetFps: Int) {
-        if (!prefs.getBoolean("adaptive_bitrate", true)) return
+        if (!prefs.getBoolean("adaptive_bitrate", true) || config.fps <= 30) return
         val key = "${bandwidthKey(host, config)}:fps"
         if (targetFps <= 0 || targetFps >= config.fps) {
             bandwidthPrefs.edit().remove(key).remove("$key:time").apply()

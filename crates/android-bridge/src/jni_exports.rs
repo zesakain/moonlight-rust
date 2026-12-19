@@ -973,7 +973,7 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeLaunchAppMtls(
         app_id.max(0) as u32,
         width.max(640) as u32,
         height.max(360) as u32,
-        fps.max(30) as u32,
+        fps.max(15) as u32,
         ri_s.to_str().unwrap_or_default(),
         ri_key_id as u32,
         local_audio != 0,

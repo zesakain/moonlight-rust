@@ -5,6 +5,23 @@
 //! refresh when the queue exceeds this limit, letting the depacketizer discard
 //! obsolete dependencies and resume at a keyframe.
 
+/// Official user-selectable FPS profiles (including cinema 24 FPS).
+pub const SUPPORTED_FPS_PROFILES: [u32; 5] = [24, 30, 60, 90, 120];
+
+/// Returns `true` if `fps` is one of the official Moonlight Rust FPS profiles.
+pub fn is_supported_fps_profile(fps: u32) -> bool {
+    SUPPORTED_FPS_PROFILES.contains(&fps)
+}
+
+/// Nominal inter-frame interval in microseconds (`~41_666 us` at 24 FPS, `~16_666 us` at 60 FPS).
+/// Returns `0` for `fps == 0`.
+pub fn frame_interval_us(fps: u32) -> u64 {
+    if fps == 0 {
+        return 0;
+    }
+    1_000_000 / u64::from(fps)
+}
+
 /// Maximum pending encoded frames before requesting recovery on a dependent
 /// picture. Allow a small burst, targeting roughly 150 ms of queued video.
 /// Zero/invalid rates disable early recovery until negotiation succeeds.
@@ -887,5 +904,35 @@ mod tests {
         assert_eq!(recommended_packet_size(1280, 720, 150, false, true), 512);
         assert!(surv.pause_client_audio);
         assert_eq!(surv.idr_cooldown_ms, 6_000);
+    }
+
+    #[test]
+    fn fps_24_profile_is_supported_unclamped_with_safe_pacing_and_queue_budget() {
+        assert!(is_supported_fps_profile(24));
+        assert!(is_supported_fps_profile(30));
+        assert!(is_supported_fps_profile(60));
+        assert!(is_supported_fps_profile(90));
+        assert!(is_supported_fps_profile(120));
+
+        // 24 FPS inter-frame interval is ~41.67 ms (41_666 us).
+        assert_eq!(frame_interval_us(24), 41_666);
+
+        // Queue limit at 24 FPS stays >= 3 frames (~125 ms) so normal jitter never triggers false backlog.
+        assert_eq!(video_queue_limit(24), 3);
+        assert!(!video_queue_recovery_due(24, 3, 500, 3_000));
+        assert!(video_queue_recovery_due(24, 4, 250, 2_000));
+
+        // 1080p <10 Mbps hint must NOT clamp or bump 24 FPS up to 30 FPS.
+        let hint =
+            evaluate_1080p_low_bw_hint(1920, 1080, 24, 6_000, Some(130), Some(35), true, 2, 0)
+                .expect("1080p 24fps <10Mbps unstable still cuts bitrate burst");
+        assert_eq!(hint.target_fps, 0);
+        assert_eq!(hint.next_bitrate_kbps, 3_300);
+
+        // 24 FPS normal/LAN queue limit is identical to base video_queue_limit.
+        assert_eq!(
+            video_queue_limit_for_stream(24, 1920, 1080, 30_000, false),
+            3
+        );
     }
 }

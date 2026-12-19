@@ -539,7 +539,7 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                     ) {
-                        listOf("30", "60", "90", "120").forEach { f ->
+                        listOf("24", "30", "60", "90", "120").forEach { f ->
                             FilterChip(
                                 selected = fps == f,
                                 onClick = {
