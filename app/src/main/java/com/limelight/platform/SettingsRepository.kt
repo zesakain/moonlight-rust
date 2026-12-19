@@ -101,11 +101,15 @@ class SettingsRepository(context: Context) {
     }
 
     /**
-     * Adaptive FPS step-down (e.g. 60 -> 30) learned ONLY for unstable 1080p <10 Mbps links.
-     * High-bandwidth (>=10 Mbps) or non-1080p configs always return `config.fps` untouched.
+     * Adaptive FPS step-down (e.g. 60 -> 30) learned ONLY for exact 1080p (1920x1080) <10 Mbps links.
+     * 360p, 480p, 720p, 1440p, 4K, Native, and >=10 Mbps configs always return `config.fps` untouched.
      */
     fun learnedLowBw1080pFps(host: String, config: StreamConfig): Int {
-        if (!config.adaptiveBitrate || config.bitrateKbps >= 10_000 || config.width < 1920) {
+        if (!config.adaptiveBitrate ||
+            config.bitrateKbps >= 10_000 ||
+            config.width != 1920 ||
+            config.height != 1080
+        ) {
             return config.fps
         }
         val key = "${bandwidthKey(host, config)}:fps"
@@ -132,7 +136,11 @@ class SettingsRepository(context: Context) {
      * Automatically expires after 24h or clears when the link recovers.
      */
     fun shouldSuggest720pFallback(host: String, config: StreamConfig): Boolean {
-        if (!config.adaptiveBitrate || config.bitrateKbps >= 10_000 || config.width < 1920) {
+        if (!config.adaptiveBitrate ||
+            config.bitrateKbps >= 10_000 ||
+            config.width != 1920 ||
+            config.height != 1080
+        ) {
             return false
         }
         val key = "${bandwidthKey(host, config)}:downscale720p"

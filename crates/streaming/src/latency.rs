@@ -35,16 +35,37 @@ pub fn idr_cooldown_ready(since_last_idr_ms: u64, degraded: bool) -> bool {
     since_last_idr_ms >= min_interval
 }
 
-/// Bitrate ceiling (kbps) below which 1080p+ unstable-link protections activate.
+/// Bitrate ceiling (kbps) below which 1080p unstable-link protections activate.
 /// Streams at or above 10 Mbps (e.g., LAN / high-bandwidth) are strictly isolated.
 pub const LOW_BW_1080P_THRESHOLD_KBPS: u32 = 10_000;
 
+/// Bitrate ceiling (kbps) for dedicated <5 Mbps 1080p & 720p optimizations.
+pub const SUB_5M_THRESHOLD_KBPS: u32 = 5_000;
+
 /// Bitrate threshold (kbps) below which persistent 1080p congestion recommends
-/// stepping down temporarily to 720p on reconnect.
+/// stepping down temporarily to 720p on reconnect (advisory only; never forces user preset).
 pub const DOWNSCALE_720P_THRESHOLD_KBPS: u32 = 5_000;
 
-/// Strict high-bandwidth isolation guard for 1080p+ low-bandwidth unstable links.
-/// Returns `true` ONLY when resolution is >=1080p, bitrate is strictly below 10 Mbps,
+/// Exact 1080p match so 1440p, 4K, and Native presets are NEVER touched.
+pub fn is_exact_1080p(width: u32, height: u32) -> bool {
+    width == 1920 && height == 1080
+}
+
+/// Exact 720p match so 360p, 480p, 1440p, 4K, and Native presets are NEVER touched.
+pub fn is_exact_720p(width: u32, height: u32) -> bool {
+    width == 1280 && height == 720
+}
+
+/// Strict isolation guard for <5 Mbps 1080p (1920x1080) or 720p (1280x720) streams.
+/// Returns `false` for all other resolutions (360p, 480p, 1440p, 4K, Native) and for >=5 Mbps.
+pub fn is_sub_5m_1080p_or_720p(width: u32, height: u32, bitrate_kbps: u32) -> bool {
+    (is_exact_1080p(width, height) || is_exact_720p(width, height))
+        && bitrate_kbps > SURVIVAL_THRESHOLD_KBPS
+        && bitrate_kbps < SUB_5M_THRESHOLD_KBPS
+}
+
+/// Strict high-bandwidth isolation guard for exact 1080p low-bandwidth (<10 Mbps) unstable links.
+/// Returns `true` ONLY when resolution is exactly 1920x1080, bitrate is strictly below 10 Mbps,
 /// and the network exhibits real instability (`poor`, high jitter >=25ms, or RTT >=100ms).
 pub fn is_1080p_low_bw_unstable(
     width: u32,
@@ -54,16 +75,43 @@ pub fn is_1080p_low_bw_unstable(
     jitter_ms: Option<u32>,
     poor: bool,
 ) -> bool {
-    let is_1080p_plus = width >= 1920 || height >= 1080;
-    if !is_1080p_plus || bitrate_kbps == 0 || bitrate_kbps >= LOW_BW_1080P_THRESHOLD_KBPS {
+    if !is_exact_1080p(width, height)
+        || bitrate_kbps == 0
+        || bitrate_kbps >= LOW_BW_1080P_THRESHOLD_KBPS
+    {
         return false;
     }
     poor || jitter_ms.is_some_and(|j| j >= 25) || rtt_ms.is_some_and(|r| r >= 100)
 }
 
-/// Stream-aware queue limit: identical to [`video_queue_limit`] on LAN/high-bandwidth,
-/// but tightens to ~80 ms (clamped 2..=4 frames) for 1080p <10 Mbps unstable streams
-/// so large fragmented I-frames and P-frames cannot accumulate multi-frame delay.
+/// Recommended UDP packet size respecting strict preset isolation:
+/// - LAN (>30 Mbps or any LAN): 1392B (untouched!)
+/// - 720p <200 Kbps Survival Mode: 512B
+/// - WAN 1080p/720p <5 Mbps: 768B (reduces fragmented I-frame loss)
+/// - All other WAN presets (360p, 480p, 1440p, 4K, Native, >=5 Mbps): 1024B (untouched!)
+pub fn recommended_packet_size(
+    width: u32,
+    height: u32,
+    bitrate_kbps: u32,
+    is_lan: bool,
+    survival_720p: bool,
+) -> u32 {
+    if survival_720p && is_exact_720p(width, height) {
+        return 512;
+    }
+    if is_lan {
+        return 1392;
+    }
+    if is_sub_5m_1080p_or_720p(width, height, bitrate_kbps) {
+        return 768;
+    }
+    1024
+}
+
+/// Stream-aware queue limit:
+/// - Exact 1080p or 720p at <5 Mbps (unstable): tight `3` frames (zero backlog)
+/// - Exact 1080p at 5–10 Mbps (unstable): ~80 ms (`2..=4` frames)
+/// - All other presets (360p, 480p, 1440p, 4K, Native, or >=10 Mbps LAN): identical to [`video_queue_limit`].
 pub fn video_queue_limit_for_stream(
     fps: u32,
     width: u32,
@@ -71,11 +119,13 @@ pub fn video_queue_limit_for_stream(
     bitrate_kbps: u32,
     unstable: bool,
 ) -> u32 {
-    if !unstable
-        || bitrate_kbps == 0
-        || bitrate_kbps >= LOW_BW_1080P_THRESHOLD_KBPS
-        || (width < 1920 && height < 1080)
-    {
+    if !unstable || bitrate_kbps == 0 {
+        return video_queue_limit(fps);
+    }
+    if is_sub_5m_1080p_or_720p(width, height, bitrate_kbps) {
+        return if fps == 0 { 0 } else { 3 };
+    }
+    if !is_exact_1080p(width, height) || bitrate_kbps >= LOW_BW_1080P_THRESHOLD_KBPS {
         return video_queue_limit(fps);
     }
     if fps == 0 {
@@ -84,10 +134,11 @@ pub fn video_queue_limit_for_stream(
     (fps.saturating_mul(80) / 1000).clamp(2, 4)
 }
 
-/// Stream-aware queue recovery policy: identical to [`video_queue_recovery_due`] on
-/// LAN/high-bandwidth. On 1080p <10 Mbps unstable links, triggers flush faster
-/// (`overload_ms >= 120`) while enforcing a stricter 3.0s IDR cooldown so large
-/// 1080p keyframes have time to reassemble without causing an IDR storm.
+/// Stream-aware queue recovery policy:
+/// - Exact 1080p <5 Mbps (unstable): `overload_ms >= 100` + `3.5s` IDR cooldown
+/// - Exact 720p <5 Mbps (unstable): `overload_ms >= 100` + `3.0s` IDR cooldown
+/// - Exact 1080p 5–10 Mbps (unstable): `overload_ms >= 120` + `3.0s` IDR cooldown
+/// - All other presets (360p, 480p, 1440p, 4K, Native, or >=10 Mbps LAN): identical to [`video_queue_recovery_due`].
 #[allow(clippy::too_many_arguments)]
 pub fn video_queue_recovery_due_for_stream(
     fps: u32,
@@ -99,10 +150,22 @@ pub fn video_queue_recovery_due_for_stream(
     bitrate_kbps: u32,
     unstable: bool,
 ) -> bool {
-    let low_bw_1080p = unstable
-        && bitrate_kbps > 0
-        && bitrate_kbps < LOW_BW_1080P_THRESHOLD_KBPS
-        && (width >= 1920 || height >= 1080);
+    if !unstable || bitrate_kbps == 0 {
+        return video_queue_recovery_due(fps, pending, overload_ms, since_refresh_ms);
+    }
+    if is_sub_5m_1080p_or_720p(width, height, bitrate_kbps) {
+        let limit = video_queue_limit_for_stream(fps, width, height, bitrate_kbps, true);
+        let min_cooldown = if is_exact_1080p(width, height) {
+            3_500
+        } else {
+            3_000
+        };
+        return limit != 0
+            && pending > limit
+            && overload_ms >= 100
+            && since_refresh_ms >= min_cooldown;
+    }
+    let low_bw_1080p = is_exact_1080p(width, height) && bitrate_kbps < LOW_BW_1080P_THRESHOLD_KBPS;
     if !low_bw_1080p {
         return video_queue_recovery_due(fps, pending, overload_ms, since_refresh_ms);
     }
@@ -110,9 +173,10 @@ pub fn video_queue_recovery_due_for_stream(
     limit != 0 && pending > limit && overload_ms >= 120 && since_refresh_ms >= 3_000
 }
 
-/// Stream-aware IDR cooldown: identical to [`idr_cooldown_ready`] on LAN/high-bandwidth.
-/// On degraded 1080p <10 Mbps links, enforces 3.0s between IDR requests to prevent
-/// fragmented 1080p I-frame storms.
+/// Stream-aware IDR cooldown:
+/// - Exact 1080p <5 Mbps (degraded): `3.5s`
+/// - Exact 720p <5 Mbps or Exact 1080p 5–10 Mbps (degraded): `3.0s`
+/// - All other presets (360p, 480p, 1440p, 4K, Native, or >=10 Mbps LAN): identical to [`idr_cooldown_ready`].
 pub fn idr_cooldown_ready_for_stream(
     since_last_idr_ms: u64,
     degraded: bool,
@@ -120,31 +184,36 @@ pub fn idr_cooldown_ready_for_stream(
     height: u32,
     bitrate_kbps: u32,
 ) -> bool {
-    let low_bw_1080p = degraded
-        && bitrate_kbps > 0
-        && bitrate_kbps < LOW_BW_1080P_THRESHOLD_KBPS
-        && (width >= 1920 || height >= 1080);
-    if !low_bw_1080p {
+    if !degraded || bitrate_kbps == 0 {
         return idr_cooldown_ready(since_last_idr_ms, degraded);
     }
-    since_last_idr_ms >= 3_000
+    if is_exact_1080p(width, height) && bitrate_kbps < SUB_5M_THRESHOLD_KBPS {
+        return since_last_idr_ms >= 3_500;
+    }
+    if (is_exact_720p(width, height) && bitrate_kbps < SUB_5M_THRESHOLD_KBPS)
+        || (is_exact_1080p(width, height) && bitrate_kbps < LOW_BW_1080P_THRESHOLD_KBPS)
+    {
+        return since_last_idr_ms >= 3_000;
+    }
+    idr_cooldown_ready(since_last_idr_ms, degraded)
 }
 
-/// Adaptive profile hint produced ONLY for unstable 1080p <10 Mbps links.
+/// Adaptive profile hint produced ONLY for unstable exact 1080p <10 Mbps links.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LowBw1080pHint {
     /// Burst-trimmed next-session bitrate (kbps), or `0` if unchanged.
     pub next_bitrate_kbps: u32,
     /// Graceful FPS step-down (e.g. `30` when configured `>30`), or `0` if unchanged.
     pub target_fps: u32,
-    /// `true` when 1080p is persistently stalled below 5 Mbps and 720p is advised on reconnect.
+    /// Advisory flag when 1080p is persistently stalled below 5 Mbps.
     pub suggest_720p_downscale: bool,
 }
 
-/// Evaluates burst-cutting bitrate, graceful FPS step-down (60 -> 30 fps), and temporary
-/// 720p reconnect fallback for 1080p <10 Mbps unstable streams.
+/// Evaluates burst-cutting bitrate and graceful FPS step-down (60 -> 30 fps) for
+/// exact 1080p (1920x1080) <10 Mbps unstable streams.
 ///
-/// Strictly returns `None` for any high-bandwidth (>=10 Mbps) or non-1080p stream.
+/// Strictly returns `None` for any high-bandwidth (>=10 Mbps) or non-1080p preset
+/// (360p, 480p, 720p, 1440p, 4K, Native).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_1080p_low_bw_hint(
     width: u32,
@@ -157,8 +226,10 @@ pub fn evaluate_1080p_low_bw_hint(
     bad_windows: u32,
     good_windows: u32,
 ) -> Option<LowBw1080pHint> {
-    let is_1080p_plus = width >= 1920 || height >= 1080;
-    if !is_1080p_plus || active_kbps == 0 || active_kbps >= LOW_BW_1080P_THRESHOLD_KBPS {
+    if !is_exact_1080p(width, height)
+        || active_kbps == 0
+        || active_kbps >= LOW_BW_1080P_THRESHOLD_KBPS
+    {
         return None;
     }
 
@@ -685,5 +756,85 @@ mod tests {
         assert_eq!(manual.next_bitrate_kbps, SURVIVAL_DEFAULT_BITRATE_KBPS);
         assert_eq!(manual.target_fps, 10);
         assert!(manual.pause_client_audio);
+    }
+
+    #[test]
+    fn sub_5m_1080p_and_720p_optimizations_are_active_and_tuned() {
+        // 1080p <5 Mbps: queue=3, fast 100ms overload, 3.5s IDR cooldown, 768B WAN / 1392B LAN.
+        assert!(is_sub_5m_1080p_or_720p(1920, 1080, 3_000));
+        assert_eq!(video_queue_limit_for_stream(60, 1920, 1080, 3_000, true), 3);
+        assert!(!video_queue_recovery_due_for_stream(
+            60, 4, 100, 3_499, 1920, 1080, 3_000, true
+        ));
+        assert!(video_queue_recovery_due_for_stream(
+            60, 4, 100, 3_500, 1920, 1080, 3_000, true
+        ));
+        assert!(!idr_cooldown_ready_for_stream(
+            3_000, true, 1920, 1080, 3_000
+        ));
+        assert!(idr_cooldown_ready_for_stream(
+            3_500, true, 1920, 1080, 3_000
+        ));
+        assert_eq!(
+            recommended_packet_size(1920, 1080, 3_000, false, false),
+            768
+        );
+        assert_eq!(
+            recommended_packet_size(1920, 1080, 3_000, true, false),
+            1392
+        );
+
+        // 720p <5 Mbps: queue=3, fast 100ms overload, 3.0s IDR cooldown, 768B WAN / 1392B LAN.
+        assert!(is_sub_5m_1080p_or_720p(1280, 720, 2_000));
+        assert_eq!(video_queue_limit_for_stream(60, 1280, 720, 2_000, true), 3);
+        assert!(video_queue_recovery_due_for_stream(
+            60, 4, 100, 3_000, 1280, 720, 2_000, true
+        ));
+        assert!(!idr_cooldown_ready_for_stream(
+            2_500, true, 1280, 720, 2_000
+        ));
+        assert!(idr_cooldown_ready_for_stream(3_000, true, 1280, 720, 2_000));
+        assert_eq!(recommended_packet_size(1280, 720, 2_000, false, false), 768);
+        assert_eq!(recommended_packet_size(1280, 720, 150, false, true), 512);
+    }
+
+    #[test]
+    fn other_resolution_presets_are_never_touched() {
+        // 360p, 480p, 1440p, 4K, and Native (2400x1080) must remain 100% untouched.
+        for (w, h) in [
+            (640u32, 360u32),
+            (854, 480),
+            (2560, 1440),
+            (3840, 2160),
+            (2400, 1080),
+        ] {
+            assert!(!is_1080p_low_bw_unstable(
+                w,
+                h,
+                3_000,
+                Some(200),
+                Some(50),
+                true
+            ));
+            assert!(!is_sub_5m_1080p_or_720p(w, h, 3_000));
+            assert_eq!(
+                video_queue_limit_for_stream(60, w, h, 3_000, true),
+                video_queue_limit(60)
+            );
+            assert_eq!(
+                video_queue_recovery_due_for_stream(60, 10, 250, 2_000, w, h, 3_000, true),
+                video_queue_recovery_due(60, 10, 250, 2_000)
+            );
+            assert_eq!(
+                idr_cooldown_ready_for_stream(2_500, true, w, h, 3_000),
+                idr_cooldown_ready(2_500, true)
+            );
+            assert_eq!(
+                evaluate_1080p_low_bw_hint(w, h, 60, 3_000, Some(150), Some(40), true, 3, 0),
+                None
+            );
+            assert_eq!(recommended_packet_size(w, h, 3_000, false, false), 1024);
+            assert_eq!(recommended_packet_size(w, h, 50_000, true, false), 1392);
+        }
     }
 }

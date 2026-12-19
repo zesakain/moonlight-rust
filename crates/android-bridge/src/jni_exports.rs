@@ -198,6 +198,25 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeEvaluateSurvival
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeRecommendedPacketSize(
+    _env: JNIEnv,
+    _class: JClass,
+    width: jint,
+    height: jint,
+    bitrate_kbps: jint,
+    is_lan: jboolean,
+    survival_720p: jboolean,
+) -> jint {
+    moonlight_streaming::latency::recommended_packet_size(
+        width.max(0) as u32,
+        height.max(0) as u32,
+        bitrate_kbps.max(0) as u32,
+        is_lan != 0,
+        survival_720p != 0,
+    ) as jint
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeObserveCongestion(
     env: JNIEnv,
     _class: JClass,

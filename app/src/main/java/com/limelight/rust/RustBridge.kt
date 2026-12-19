@@ -73,6 +73,13 @@ object RustBridge {
         goodWindows: Int,
         manualSurvival: Boolean,
     ): Boolean
+    external fun nativeRecommendedPacketSize(
+        width: Int,
+        height: Int,
+        bitrateKbps: Int,
+        isLan: Boolean,
+        survival720p: Boolean,
+    ): Int
     external fun nativeObserveCongestion(state: IntArray, activeKbps: Int, ceilingKbps: Int, rttMs: Int, poor: Boolean): Int
     external fun nativeRecoveryObserve(
         state: IntArray,
