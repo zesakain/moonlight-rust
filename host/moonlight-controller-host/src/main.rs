@@ -12,6 +12,9 @@ use moonlight_core::MouseButton;
 use moonlight_protocol::ControllerOnlyPayload;
 use moonlight_transport::SecureChannel;
 
+#[cfg(target_os = "linux")]
+mod linux_uinput;
+
 const DEFAULT_BIND: &str = "0.0.0.0:48099";
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -21,6 +24,18 @@ pub trait HostInputInjector {
     fn mouse_move(&mut self, dx: i16, dy: i16);
     fn mouse_button(&mut self, button: MouseButton, down: bool);
     fn mouse_scroll(&mut self, dx: i16, dy: i16);
+    #[allow(clippy::too_many_arguments)]
+    fn gamepad_state(
+        &mut self,
+        _buttons: u32,
+        _left_trigger: u8,
+        _right_trigger: u8,
+        _left_stick_x: i16,
+        _left_stick_y: i16,
+        _right_stick_x: i16,
+        _right_stick_y: i16,
+    ) {
+    }
 }
 
 #[derive(Default)]
@@ -43,10 +58,11 @@ impl ClientSession {
         for btn in buttons {
             injector.mouse_button(btn, false);
         }
+        injector.gamepad_state(0, 0, 0, 0, 0, 0, 0);
     }
 }
 
-/// Logging/dry-run injector used when `--dry-run` is passed or on non-Windows targets.
+/// Logging/dry-run injector used when `--dry-run` is passed or on unsupported targets.
 struct LoggingInjector;
 
 impl HostInputInjector for LoggingInjector {
@@ -61,6 +77,11 @@ impl HostInputInjector for LoggingInjector {
     }
     fn mouse_scroll(&mut self, dx: i16, dy: i16) {
         println!("[input] mouse_scroll dx={dx} dy={dy}");
+    }
+    fn gamepad_state(&mut self, buttons: u32, lt: u8, rt: u8, lx: i16, ly: i16, rx: i16, ry: i16) {
+        println!(
+            "[input] gamepad btn=0x{buttons:08X} lt={lt} rt={rt} ls=({lx},{ly}) rs=({rx},{ry})"
+        );
     }
 }
 
@@ -271,7 +292,27 @@ fn main() {
         } else {
             Box::new(LoggingInjector)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        if !dry_run {
+            match linux_uinput::LinuxXboxUinputInjector::create() {
+                Ok(dev) => {
+                    println!(
+                        "[uinput] Created virtual Xbox 360 Controller (\"Microsoft X-Box 360 pad\", 045e:028e)"
+                    );
+                    Box::new(dev)
+                }
+                Err(err) => {
+                    eprintln!("[uinput] Failed to open /dev/uinput: {err}");
+                    eprintln!(
+                        "[uinput] Hint: run `sudo modprobe uinput` and grant access (e.g. `sudo usermod -aG input $USER` or run with sudo), or pass --dry-run."
+                    );
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            Box::new(LoggingInjector)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let _ = dry_run;
             Box::new(LoggingInjector)
@@ -360,8 +401,24 @@ fn apply_payload(
         }
         ControllerOnlyPayload::MouseMove { dx, dy } => injector.mouse_move(dx, dy),
         ControllerOnlyPayload::Scroll { dx, dy } => injector.mouse_scroll(dx, dy),
-        ControllerOnlyPayload::Gamepad { .. } => {
-            // Virtual Xbox/ViGEm gamepad injection hooks here when ViGEmBus driver is present.
+        ControllerOnlyPayload::Gamepad {
+            buttons,
+            left_trigger,
+            right_trigger,
+            left_stick_x,
+            left_stick_y,
+            right_stick_x,
+            right_stick_y,
+        } => {
+            injector.gamepad_state(
+                buttons,
+                left_trigger,
+                right_trigger,
+                left_stick_x,
+                left_stick_y,
+                right_stick_x,
+                right_stick_y,
+            );
         }
     }
 }
