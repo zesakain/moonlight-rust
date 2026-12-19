@@ -806,13 +806,7 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 recoveryPowerGuard?.release()
                 StreamDiagnostics.transition("CONNECTED", "mode=$operatingMode")
                 if (operatingMode != LiveStreamOverlayHost.MODE_REMOTE_DESKTOP) {
-                    MoonBridge.sendControllerArrivalEvent(
-                        0.toByte(),
-                        1.toShort(),
-                        MoonBridge.LI_CTYPE_XBOX,
-                        0x3FFFFF,
-                        MoonBridge.LI_CCAP_ANALOG_TRIGGERS,
-                    )
+                    announceXboxControllerArrival(attempt = 1)
                 }
                 Log.i(TAG, "StreamingActivity connected ($appName @ $hostAddress)")
                 runOnUiThread {
@@ -1079,6 +1073,29 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
         }, "MoonlightAutoReconnect").start()
         return true
+    }
+
+    private fun announceXboxControllerArrival(attempt: Int) {
+        if (!connected || streamStopped.get()) return
+        val rc = try {
+            val res = MoonBridge.sendControllerArrivalEvent(
+                0.toByte(),
+                1.toShort(),
+                MoonBridge.LI_CTYPE_XBOX,
+                0x3FFFFF,
+                MoonBridge.LI_CCAP_ANALOG_TRIGGERS,
+            )
+            // Send an initial neutral report so Sunshine hot-plugs ViGEm/uinput slot 0 immediately.
+            MoonBridge.sendMultiControllerInput(0, 1, 0, 0, 0, 0, 0, 0, 0)
+            res
+        } catch (t: Throwable) {
+            Log.w(TAG, "Xbox controller arrival failed (attempt $attempt): ${t.message}")
+            -1
+        }
+        Log.i(TAG, "Xbox controller arrival sent (attempt=$attempt rc=$rc)")
+        if (rc != 0 && attempt < 4) {
+            congestionHandler.postDelayed({ announceXboxControllerArrival(attempt + 1) }, 500L)
+        }
     }
 
     private fun startControllerOnlyWatchdog() {
