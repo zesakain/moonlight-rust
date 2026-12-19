@@ -2,38 +2,43 @@
 
 [![Rust Workspace CI](https://github.com/zesakain/moonlight-rust/actions/workflows/rust.yml/badge.svg)](https://github.com/zesakain/moonlight-rust/actions/workflows/rust.yml)
 [![Android CI](https://github.com/zesakain/moonlight-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/zesakain/moonlight-rust/actions/workflows/ci.yml)
+[![Nightly APK Release](https://github.com/zesakain/moonlight-rust/actions/workflows/nightly-release.yml/badge.svg)](https://github.com/zesakain/moonlight-rust/actions/workflows/nightly-release.yml)
+[![Dynamic Release](https://github.com/zesakain/moonlight-rust/actions/workflows/release.yml/badge.svg)](https://github.com/zesakain/moonlight-rust/actions/workflows/release.yml)
 
-**Moonlight Rust** is an independent, Rust-powered evolution of Moonlight Android into a next-generation low-latency game streaming client, remote desktop client, and universal programmable virtual controller platform for Android.
+**Moonlight Rust** is an independent, **Zero-Java** (pure Kotlin + Rust + Jetpack Compose) evolution of Moonlight Android into a low-latency game streaming client, remote desktop client, and universal programmable virtual controller platform for Android.
 
-It preserves interoperability with [Sunshine](https://github.com/LizardByte/Sunshine), Apollo, and GameStream-compatible hosts while progressively migrating core input, profile, editor, protocol, transport, and streaming systems into a modular Rust workspace paired with a Jetpack Compose + AGSL + Custom Canvas Android UI.
+It preserves full interoperability with [Sunshine](https://github.com/LizardByte/Sunshine), Apollo, and GameStream-compatible hosts while running core input, profile, editor, protocol, transport, and discovery logic inside a modular Rust workspace (`libmoonlight_android_bridge.so`) paired with a Jetpack Compose + AGSL + Custom Canvas Android UI.
 
 ---
 
 ## Core Operating Modes
 
-- **Game Streaming Mode** — Low-latency hardware-decoded video/audio streaming (`MediaCodec` / `AudioTrack`) with a live in-stream virtual controller overlay, collapsible top-left floating HUD orb, software keyboard (`KB`), and Client (HP) / Server (PC) audio routing.
-- **Remote Desktop Mode** — Ergonomic desktop interaction with a fullscreen precision relative touchpad, Left/Middle/Right mouse buttons (with click-and-drag), vertical scroll buttons, modifier keys (`Ctrl`, `Shift`, `Alt`, `Win`), quick shortcuts (`Esc`, `Alt+Tab`, `Copy`, `Paste`), adjustable pointer sensitivity, and software keyboard invocation.
-- **Controller-Only Mode** — Fullscreen landscape virtual controller mode:
-  - **Sunshine Compatibility Session:** Connects live over Sunshine with video hidden and audio muted on the phone, sharing 100% of in-stream controller layouts and custom keys.
-  - **Genuine Input-Only Companion Host (`host/moonlight-controller-host`):** Standalone Rust UDP host service using authenticated **ChaCha20-Poly1305** encryption, monotonic replay protection (`ReplayGuard`), automatic timeout input-release, and Win32 `SendInput` injection with zero video or audio transmission.
+- **Game Streaming Mode** — Hardware-decoded video (`MediaCodec` with low-latency hints, burst frame-drop catchup, and instant `DR_NEED_IDR` recovery) and low-latency PCM audio (`AudioTrack` with audio focus, blocking partial-write handling, and 60 ms jitter cushion).
+  - Unstable-network optimizations: `STREAM_CFG_AUTO` (auto LAN/WAN/Tailscale detection), `1024`-byte MTU packets, HEVC/AV1 Reference Frame Invalidation + Intra-Refresh, bitrate down to **1 Mbps** (`1–150 Mbps`), and live `⚠POOR` network warnings.
+  - Live **Performance Overlay HUD** (`Resolution · Live/Target FPS · Codec/HDR · Bitrate · RTT ± jitter · Decode ms · Queue · IDR`).
+  - **Enable HDR** (HEVC/AV1 10-bit Main10 + Rec.2020 + Full Range).
+  - **Pause Touch Cursor** quick toggle so empty-space touches never interfere while gaming with the virtual controller.
+  - **Touchscreen Trackpad & Physical Mouse** (1-finger drag move, 1-finger tap left-click, 2-finger tap right-click, 2-finger drag vertical/horizontal scroll, plus USB/Bluetooth mouse support).
+  - **Software Keyboard (`KB`)** via IME-capable `StreamSurfaceView` and full `KeyEventTranslator`.
+- **Remote Desktop Mode** — Fullscreen precision relative touchpad, dedicated Left/Middle/Right click buttons, vertical scroll controls, modifier keys (`Ctrl`, `Shift`, `Alt`, `Win`), quick shortcuts (`Esc`, `Alt+Tab`, `Copy`, `Paste`), adjustable pointer sensitivity, and software keyboard invocation.
+- **Controller-Only Mode** — Landscape wireless virtual controller without decoding video or playing audio on the phone:
+  - **Direct Sunshine No-Decode Mode (Default — zero extra server):** Connects directly to your paired Sunshine host with client-side no-op video/audio renderers (0 `MediaCodec`, 0 `AudioTrack`, minimal `640×360 @ 30fps / 500 kbps` keepalive, audio stays on PC speakers) and full Sunshine built-in ViGEm Xbox 360 virtual controller support.
+  - **Standalone Companion Host (`host/moonlight-controller-host`):** Optional Rust UDP host service using authenticated **ChaCha20-Poly1305** encryption, monotonic replay protection (`ReplayGuard`), automatic timeout input-release, and Win32 `SendInput` injection with zero video or audio packets.
 
 ---
 
 ## Universal Virtual Controller & Controller Studio
 
-- **Built-in Presets:**
-  - **Xbox Standard** (dual analog sticks, ABXY, D-pad, triggers, bumpers, View/Menu)
-  - **Nintendo Switch Layout** (Nintendo A/B/X/Y placement, ZL/ZR/L/R/+/- over standard gamepad events)
+- **Built-in Presets (with Default Layout Selector in Settings):**
+  - **Xbox Standard** (dual pixel-space circular analog sticks, ABXY, D-pad, triggers, bumpers, View/Menu)
+  - **Nintendo Switch Layout** (Nintendo A/B/X/Y placement, ZL/ZR/L/R/+/- over standard XInput gamepad events)
   - **MMORPG Custom** (WASD keyboard joystick, Sprint toggle `Shift`, Attack `F`, Skill `1`, `Ctrl+1`, Bag `I`, Map `M`, relative Camera touchpad, RMB)
-- **Live Customization (In-Stream & Studio):**
-  - Add arbitrary custom keyboard/mouse buttons (`+Space`, `+E`, `+Q`, `+R`, `+F`, `+Tab`, `+Esc`, `+Shift`, `+LMB`, `+RMB`).
-  - Drag-to-move any control, resize individually (`Size − / +`) or globally (`All − / +`), delete custom buttons, reset, and persist layouts per preset.
+- **Live Customization & Persistence:**
+  - Choose your **Default Controller Layout** in **Settings** (or switch in-stream) — automatically applied to every future Game Streaming, Controller-Only, and Controller Studio session.
+  - Add custom keyboard/mouse buttons (`+Space`, `+E`, `+Q`, `+R`, `+F`, `+Tab`, `+Esc`, `+Shift`, `+LMB`, `+RMB`), drag-to-move, resize (`Size − / +`, `All − / +`), delete, reset, and persist via shared schema-v2 JSON (`ControllerProfileJson`).
   - Material presets: **Frosted Glass**, **Graphite**, **OLED**, **Minimal**, **Transparent**, adjustable opacity, and **Left-Handed Mirror**.
-- **Lunar Design System & AGSL:**
-  - Graphite Dark, OLED Black, and Lunar Silver themes.
-  - Procedural AGSL `RuntimeShader` glass surfaces on Android 13+ (API 33+) with graceful gradient fallbacks on older devices and accessibility options (Reduced Motion, Reduced Transparency, Adaptive Shaders, Haptic Strength).
-- **Legacy Moonlight Features Preserved:**
-  - Live LAN discovery & pairing (`ComputerManagerService`), manual IP add, Wake-on-LAN (`WOL`), Network Connection Test, Host Details, Unpair/Delete PC, Quit Running App, HDR/Running badges, Resolution/FPS/Bitrate/Codec/HDR/Perf Overlay controls, and full access to classic `StreamSettings`.
+- **Runtime Diagnostics:**
+  - In-stream **Menu → Diagnostics** panel and Logcat tag `MoonlightDiag` exposing Kotlin + native counters (touch events, Rust dispatch packets, sink drops, JNI calls, native `LiSend*` accept/reject, Opus frames decoded, `AudioTrack` writes/errors, and session state transitions).
 
 ---
 
@@ -45,22 +50,33 @@ moonlight-rust/
 │   ├── core/                     # OperatingMode, KeyCode (VK), ModifierFlags, MouseButton, GamepadButtons
 │   ├── input-engine/             # Ref-counted shared bindings, toggles, 8-way WASD, radial deadzones, release_all()
 │   ├── controller-profile/       # Versioned JSON schema (v1), validation, Xbox/Switch/MMORPG/Desktop presets
-│   ├── virtual-controller/       # Multi-touch runtime, component-targeted pointer dispatch, radial menus
+│   ├── virtual-controller/       # Multi-touch runtime, pixel-space circular sticks, component-targeted dispatch
 │   ├── controller-editor-core/   # Undo/redo, grid snap, safe-area clamping, alignment, JSON import/export
 │   ├── protocol/                 # NvHTTP XML parser, RTSP/1.0 codec, GameStream binary wire encoder, ReplayGuard
-│   ├── transport/                # ChaCha20-Poly1305 encrypted UDP channel, ControllerOnlyClient, Rust WOL
-│   ├── streaming/                # RFC 3550 RTP header parser, VideoDepacketizer (IDR/loss), AudioDepacketizer
+│   ├── transport/                # ChaCha20-Poly1305 encrypted UDP channel, ControllerOnlyClient, Rust mDNS/mTLS/WOL
+│   ├── streaming/                # RFC 3550 RTP header parser, VideoDepacketizer, AudioDepacketizer
 │   ├── session/                  # Operating mode & MediaPipelineConfig lifecycle state machine
 │   └── android-bridge/           # JNI (`jni` 0.21) & C-ABI cdylib (`libmoonlight_android_bridge.so`)
 ├── host/
-│   └── moonlight-controller-host/# Standalone authenticated Rust Controller-Only companion host (no video/audio)
-├── app/                          # Android app (Jetpack Compose + AGSL + Custom Canvas + NDK/JNI)
-└── docs/                         # ARCHITECTURE.md, ROADMAP.md, PROGRESS.md, and ADRs
+│   └── moonlight-controller-host/# Optional standalone encrypted UDP Controller-Only companion host
+├── app/                          # Pure-Kotlin Android app (Jetpack Compose + AGSL + Custom Canvas + NDK/JNI)
+└── docs/                         # ARCHITECTURE.md, FUNCTIONAL_AUDIT.md, ROADMAP.md, PROGRESS.md, ADRs
 ```
 
 ---
 
-## Building & Testing
+## CI/CD & Releases
+
+| Workflow | Trigger | What it builds |
+| --- | --- | --- |
+| [rust.yml](.github/workflows/rust.yml) | Push / PR | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace` |
+| [ci.yml](.github/workflows/ci.yml) | Push / PR | Full Gradle Android build & lint |
+| [nightly-release.yml](.github/workflows/nightly-release.yml) | Push to `master`, daily 18:00 UTC, manual | Rust workspace tests + cross-compiled Rust JNI (`arm64-v8a` & `armeabi-v7a`) + Nightly APK + SHA-256 |
+| [release.yml](.github/workflows/release.yml) | Git tag `v*` or manual `workflow_dispatch` | Full Rust checks + Android Rust JNI (`arm64-v8a` & `armeabi-v7a`) + Android APK (release/debug) + Windows `moonlight-controller-host.exe` + dynamic changelog & SHA-256 GitHub Release |
+
+---
+
+## Building & Testing Locally
 
 ### 1. Rust Workspace & Companion Host
 ```powershell
@@ -70,21 +86,19 @@ cargo test --workspace
 cargo build -p moonlight-controller-host --release
 ```
 
-Run the standalone Controller-Only companion host on Windows (requires an explicit pairing secret):
-```powershell
-.\target\release\moonlight-controller-host.exe --secret your-min-8-char-secret --bind 0.0.0.0:48099
-```
-
 ### 2. Cross-Compile Rust JNI for Android (`arm64-v8a`)
 ```powershell
 rustup target add aarch64-linux-android
-$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$env:ANDROID_HOME\ndk\29.0.14206865\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android21-clang.cmd"
+$ndk = "$env:ANDROID_HOME\ndk\29.0.14206865\toolchains\llvm\prebuilt\windows-x86_64\bin"
+$env:CC_aarch64_linux_android = "$ndk\aarch64-linux-android21-clang.cmd"
+$env:AR_aarch64_linux_android = "$ndk\llvm-ar.exe"
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "$ndk\aarch64-linux-android21-clang.cmd"
 cargo build -p moonlight-android-bridge --target aarch64-linux-android --release
 Copy-Item target\aarch64-linux-android\release\libmoonlight_android_bridge.so app\src\main\jniLibs\arm64-v8a\
 ```
 
 ### 3. Build Android APK
-Requires Android SDK (Platform 37.0, Build-Tools 36.0.0), NDK `29.0.14206865`, and JDK 17/21+:
+Requires Android SDK (Platform 37, Build-Tools 36), NDK `29.0.14206865`, and JDK 17/21/25:
 ```powershell
 git submodule update --init --recursive
 .\gradlew.bat assembleNonRootDebug
@@ -92,14 +106,14 @@ git submodule update --init --recursive
 
 ---
 
-## Documentation & Multi-Agent Standards
+## Documentation
 
 - [AGENTS.md](AGENTS.md) — Multi-agent engineering rules and verification commands
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System boundaries and migration architecture
+- [docs/FUNCTIONAL_AUDIT.md](docs/FUNCTIONAL_AUDIT.md) — End-to-end functional audit & real-device verification log
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System boundaries and Rust/Kotlin architecture
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Phased implementation plan
-- [docs/PROGRESS.md](docs/PROGRESS.md) — Verified implementation status
+- [docs/PROGRESS.md](docs/PROGRESS.md) — Implementation status
 - [docs/decisions/](docs/decisions/) — Architectural Decision Records (ADRs)
-- [CHANGELOG.md](CHANGELOG.md) — Version history
 
 ---
 
