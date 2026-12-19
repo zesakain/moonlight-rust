@@ -11,7 +11,6 @@ members = [
     "crates/streaming",
     "crates/session",
     "crates/android-bridge",
-    "host/moonlight-controller-host",
 ]
 
 [workspace.package]

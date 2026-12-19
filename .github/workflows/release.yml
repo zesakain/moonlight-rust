@@ -15,11 +15,6 @@ on:
         type: boolean
         required: false
         default: false
-      build_companion_host:
-        description: 'Also build & attach Windows moonlight-controller-host.exe'
-        type: boolean
-        required: false
-        default: true
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -39,7 +34,6 @@ jobs:
       short_sha: ${{ steps.resolve.outputs.short_sha }}
       full_sha: ${{ steps.resolve.outputs.full_sha }}
       prev_tag: ${{ steps.resolve.outputs.prev_tag }}
-      build_companion: ${{ steps.resolve.outputs.build_companion }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -55,7 +49,6 @@ jobs:
 
           if [ "${{ github.event_name }}" = "push" ]; then
             TAG="${GITHUB_REF_NAME}"
-            BUILD_COMPANION="true"
           else
             INPUT_TAG="${{ inputs.tag }}"
             if [ -n "$INPUT_TAG" ]; then
@@ -63,7 +56,6 @@ jobs:
             else
               TAG="v${DATE_STAMP}-${SHORT_SHA}"
             fi
-            BUILD_COMPANION="${{ inputs.build_companion_host }}"
           fi
 
           VERSION="${TAG#v}"
@@ -80,7 +72,6 @@ jobs:
           echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
           echo "full_sha=${FULL_SHA}" >> "$GITHUB_OUTPUT"
           echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
-          echo "build_companion=${BUILD_COMPANION}" >> "$GITHUB_OUTPUT"
 
           echo "Release metadata: tag=${TAG}, version=${VERSION}, prerelease=${PRERELEASE}, prev_tag=${PREV_TAG:-<none>}"
 
@@ -185,94 +176,10 @@ jobs:
           name: release-android
           path: dist-android/
 
-  build-companion-windows:
-    name: Build Windows Companion Host
-    needs: meta
-    if: needs.meta.outputs.build_companion == 'true'
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-companion-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-companion-cargo-
-
-      - name: Build moonlight-controller-host (Windows x64)
-        run: |
-          cargo build -p moonlight-controller-host --release
-          New-Item -ItemType Directory -Force dist-windows | Out-Null
-          Copy-Item target\release\moonlight-controller-host.exe "dist-windows\moonlight-controller-host-${{ needs.meta.outputs.version }}-${{ needs.meta.outputs.short_sha }}-windows-x64.exe"
-          Get-ChildItem dist-windows
-
-      - name: Upload Windows companion artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-windows
-          path: dist-windows/
-
-  build-companion-linux:
-    name: Build Linux Companion Host (Static musl)
-    needs: meta
-    if: needs.meta.outputs.build_companion == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install musl-tools
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-
-      - name: Install Rust toolchain (musl target)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-musl
-
-      - name: Cache Cargo dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-companion-musl-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-companion-musl-cargo-
-
-      - name: Build moonlight-controller-host (Linux x64 static musl)
-        run: |
-          cargo build -p moonlight-controller-host --release --target x86_64-unknown-linux-musl
-          mkdir -p dist-linux
-          BIN_NAME="moonlight-controller-host-${{ needs.meta.outputs.version }}-${{ needs.meta.outputs.short_sha }}-linux-x64-static"
-          cp target/x86_64-unknown-linux-musl/release/moonlight-controller-host "dist-linux/${BIN_NAME}"
-          chmod +x "dist-linux/${BIN_NAME}"
-          (cd dist-linux && tar -czf "${BIN_NAME}.tar.gz" "${BIN_NAME}" && rm -f "${BIN_NAME}")
-          ls -lh dist-linux/
-
-      - name: Upload Linux companion artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-linux
-          path: dist-linux/
-
   publish-release:
     name: Publish Dynamic GitHub Release
-    needs: [meta, build-android, build-companion-windows, build-companion-linux]
-    if: always() && needs.meta.result == 'success' && needs.build-android.result == 'success' && (needs.build-companion-windows.result == 'success' || needs.build-companion-windows.result == 'skipped') && (needs.build-companion-linux.result == 'success' || needs.build-companion-linux.result == 'skipped')
+    needs: [meta, build-android]
+    if: always() && needs.meta.result == 'success' && needs.build-android.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -288,7 +195,7 @@ jobs:
       - name: Collect assets & generate SHA-256 checksums
         run: |
           mkdir -p release-assets
-          find dist-all -type f \( -name '*.apk' -o -name '*.exe' -o -name '*.tar.gz' \) -exec cp {} release-assets/ \;
+          find dist-all -type f -name '*.apk' -exec cp {} release-assets/ \;
           (cd release-assets && sha256sum * > SHA256SUMS.txt)
           ls -lh release-assets/
           cat release-assets/SHA256SUMS.txt
@@ -330,12 +237,6 @@ jobs:
           fi
 
           ASSETS=(release-assets/*.apk release-assets/SHA256SUMS.txt)
-          if compgen -G "release-assets/*.exe" > /dev/null; then
-            ASSETS+=(release-assets/*.exe)
-          fi
-          if compgen -G "release-assets/*.tar.gz" > /dev/null; then
-            ASSETS+=(release-assets/*.tar.gz)
-          fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber

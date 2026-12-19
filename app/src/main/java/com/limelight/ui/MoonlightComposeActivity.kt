@@ -57,11 +57,6 @@ class MoonlightComposeActivity : ComponentActivity() {
     private val editLocalIpInput = mutableStateOf("")
     private val editExternalIpInput = mutableStateOf("")
 
-    private val showControllerOnlyDialog = mutableStateOf(false)
-    private val coHostInput = mutableStateOf("")
-    private val coPortInput = mutableStateOf(ControllerOnlyActivity.DEFAULT_PORT.toString())
-    private val coSecretInput = mutableStateOf("")
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -230,72 +225,6 @@ class MoonlightComposeActivity : ComponentActivity() {
                     },
                     dismissButton = {
                         TextButton(onClick = { editEndpointsHostUuid.value = null }) {
-                            Text("Cancel")
-                        }
-                    },
-                )
-            }
-
-            if (showControllerOnlyDialog.value) {
-                AlertDialog(
-                    onDismissRequest = { showControllerOnlyDialog.value = false },
-                    title = { Text("Controller-Only Mode (No Video/Audio)") },
-                    text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = "Connects via encrypted UDP to moonlight-controller-host on your PC (zero video/audio).",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                            OutlinedTextField(
-                                value = coHostInput.value,
-                                onValueChange = { coHostInput.value = it },
-                                label = { Text("Host IP") },
-                                placeholder = { Text("192.168.100.27 or 100.x.x.x") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            OutlinedTextField(
-                                value = coPortInput.value,
-                                onValueChange = { coPortInput.value = it.filter(Char::isDigit) },
-                                label = { Text("UDP Port") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            OutlinedTextField(
-                                value = coSecretInput.value,
-                                onValueChange = { coSecretInput.value = it },
-                                label = { Text("Pairing Secret (min 8 chars)") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    },
-                    confirmButton = {
-                        TextButton(
-                            enabled = coHostInput.value.isNotBlank() && coSecretInput.value.length >= 8,
-                            onClick = {
-                                val host = coHostInput.value.trim()
-                                val port = coPortInput.value.toIntOrNull() ?: ControllerOnlyActivity.DEFAULT_PORT
-                                val secret = coSecretInput.value
-                                getSharedPreferences("moonlight_controller_only", MODE_PRIVATE).edit()
-                                    .putString("host", host)
-                                    .putInt("port", port)
-                                    .putString("secret", secret)
-                                    .apply()
-                                showControllerOnlyDialog.value = false
-                                val intent = Intent(this@MoonlightComposeActivity, ControllerOnlyActivity::class.java).apply {
-                                    putExtra(ControllerOnlyActivity.EXTRA_HOST, host)
-                                    putExtra(ControllerOnlyActivity.EXTRA_PORT, port)
-                                    putExtra(ControllerOnlyActivity.EXTRA_SECRET, secret)
-                                }
-                                startActivity(intent)
-                            },
-                        ) {
-                            Text("Connect")
-                        }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { showControllerOnlyDialog.value = false }) {
                             Text("Cancel")
                         }
                     },
