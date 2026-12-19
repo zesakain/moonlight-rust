@@ -52,15 +52,24 @@ fun MoonlightRootApp(
         onLandscapeModeChanged(landscape)
     }
 
+    val ctx = androidx.compose.ui.platform.LocalContext.current
     var appearance by remember { mutableStateOf(LunarAppearance.Dark) }
     var accessibility by remember { mutableStateOf(LunarAccessibilityConfig()) }
     var selectedMode by remember { mutableStateOf(OperatingMode.GameStreaming) }
-    var activeProfile by remember { mutableStateOf(BuiltinProfiles.xboxStandard()) }
+    var activeProfile by remember {
+        val prefs = ctx.getSharedPreferences("moonlight_rust_controller_layouts", android.content.Context.MODE_PRIVATE)
+        val savedId = prefs.getString("active_profile_id", null)
+        val base = BuiltinProfiles.allPresets().find { it.id == savedId } ?: BuiltinProfiles.xboxStandard()
+        val loaded = prefs.getString("layout_v2_${base.id}", null)
+            ?.let { runCatching { com.limelight.rust.ControllerProfileJson.fromJson(it) }.getOrNull() }
+            ?.takeIf { it.components.isNotEmpty() }
+            ?: base
+        mutableStateOf(loaded)
+    }
     var materialPreset by remember { mutableStateOf(ControllerMaterialPreset.FrostedGlass) }
     var controllerOpacity by remember { mutableFloatStateOf(0.85f) }
     val displayHostName = hosts.firstOrNull()?.name ?: activeHostName
 
-    val ctx = androidx.compose.ui.platform.LocalContext.current
     MoonlightLunarTheme(appearance = appearance, accessibility = accessibility) {
         NavHost(navController = navController, startDestination = "home") {
             composable("home") {

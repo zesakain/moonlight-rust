@@ -472,7 +472,7 @@ fun LiveStreamControllerOverlay(
                         FilterChip(selected = false, onClick = { showSettingsPanel = false }, label = { Text("Close") })
                     }
 
-                    Text("Layout Preset (Xbox / Nintendo / Custom)", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                    Text("Layout Preset (saved as default for next stream)", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -483,7 +483,8 @@ fun LiveStreamControllerOverlay(
                                 onClick = {
                                     dispatcher.releaseAll()
                                     profile = loadCustomProfile(context, preset)
-                                    saveCustomProfile(context, profile)
+                                    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                        .edit().putString("active_profile_id", preset.id).apply()
                                     controllerEnabled = true
                                 },
                                 label = { Text(preset.name) },

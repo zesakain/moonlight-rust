@@ -58,6 +58,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.platform.LocalContext
 import com.limelight.platform.AudioMuteState
 import com.limelight.platform.SettingsRepository
+import com.limelight.rust.BuiltinProfiles
 import com.limelight.rust.OperatingMode
 import kotlin.math.max
 import kotlin.math.min
@@ -421,6 +422,12 @@ fun SettingsScreen(
     val nativeRes = "${max(dm.widthPixels, dm.heightPixels)}x${min(dm.widthPixels, dm.heightPixels)}"
     var search by remember { mutableStateOf("") }
     var audioOnServer by remember { mutableStateOf(prefs.getBoolean("checkbox_host_audio", false)) }
+    val controllerPrefs = remember(context) {
+        context.getSharedPreferences("moonlight_rust_controller_layouts", android.content.Context.MODE_PRIVATE)
+    }
+    var defaultPresetId by remember {
+        mutableStateOf(controllerPrefs.getString("active_profile_id", BuiltinProfiles.xboxStandard().id) ?: BuiltinProfiles.xboxStandard().id)
+    }
     var resolution by remember { mutableStateOf(prefs.getString("list_resolution", "1280x720") ?: "1280x720") }
     var fps by remember { mutableStateOf(prefs.getString("list_fps", "60") ?: "60") }
     val settingsRepo = remember(context) { SettingsRepository(context) }
@@ -573,6 +580,41 @@ fun SettingsScreen(
                             onClick = onTestNetwork,
                             label = { Text("Test Network") },
                         )
+                    }
+                }
+            }
+        }
+
+        if ("controller layout preset default xbox switch nintendo mmorpg gamepad".contains(search.lowercase()) || search.isBlank()) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.medium)
+                        .lunarGlassSurface()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("Default Controller Layout", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                    Text(
+                        "Automatically loads this preset every time you start a stream or Controller-Only session.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textSecondary,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    ) {
+                        BuiltinProfiles.allPresets().forEach { preset ->
+                            FilterChip(
+                                selected = defaultPresetId == preset.id,
+                                onClick = {
+                                    defaultPresetId = preset.id
+                                    controllerPrefs.edit().putString("active_profile_id", preset.id).apply()
+                                },
+                                label = { Text(preset.name) },
+                            )
+                        }
                     }
                 }
             }
