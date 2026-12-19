@@ -248,6 +248,27 @@ class MediaCodecVideoSink(
         }
     }
 
+    /**
+     * Flushes stale queued frames inside MediaCodec before resyncing on a new IDR keyframe.
+     * Only called during sustained backlog recovery; never invoked on healthy LAN streams.
+     */
+    fun flushForKeyframe() {
+        if (stopped) return
+        synchronized(lock) {
+            if (stopped) return
+            val decoder = codec ?: return
+            try {
+                decoder.flush()
+                consecutiveTimeouts = 0
+                lastProgressMs = 0L
+                lastPictureSubmitMs = 0L
+            } catch (e: Exception) {
+                Log.w(TAG, "Decoder flushForKeyframe failed: ${e.message}")
+                outputFailed = true
+            }
+        }
+    }
+
     fun stop() {
         stopped = true
         outputThread?.interrupt()

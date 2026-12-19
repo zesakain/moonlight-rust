@@ -38,6 +38,17 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeVideoQueueRecove
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeIdrCooldownReady(
+    _env: JNIEnv,
+    _class: JClass,
+    since_last_idr_ms: jlong,
+    degraded: jboolean,
+) -> jboolean {
+    moonlight_streaming::latency::idr_cooldown_ready(since_last_idr_ms.max(0) as u64, degraded != 0)
+        as jboolean
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeObserveCongestion(
     env: JNIEnv,
     _class: JClass,

@@ -447,6 +447,8 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                         if (recover) {
                             lastRefresh = now
                             overloadedSince = 0
+                            // Purge stale internal decoder buffers before resyncing on the next IDR.
+                            videoSink?.flushForKeyframe()
                             StreamDiagnostics.inc(Counter.VIDEO_QUEUE_RECOVERIES)
                             StreamDiagnostics.idrRequests++
                             return MoonBridge.DR_NEED_IDR
@@ -460,10 +462,19 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 val t0 = android.os.SystemClock.elapsedRealtimeNanos()
                 val ok = videoSink?.submitAccessUnit(decodeUnitData, decodeUnitLength, receiveTimeUs, isKey, isCodecConfig) ?: true
                 if (!ok) {
-                    lastRefresh = now
-                    overloadedSince = 0
-                    StreamDiagnostics.idrRequests++
-                    return MoonBridge.DR_NEED_IDR
+                    val sinceLastIdr = if (lastRefresh == 0L) Long.MAX_VALUE else now - lastRefresh
+                    val canRequestIdr = try {
+                        RustBridge.nativeIdrCooldownReady(sinceLastIdr, StreamDiagnostics.connectionPoor)
+                    } catch (_: UnsatisfiedLinkError) {
+                        sinceLastIdr >= if (StreamDiagnostics.connectionPoor) 2_500L else 1_000L
+                    }
+                    if (canRequestIdr) {
+                        lastRefresh = now
+                        overloadedSince = 0
+                        StreamDiagnostics.idrRequests++
+                        return MoonBridge.DR_NEED_IDR
+                    }
+                    return MoonBridge.DR_OK
                 }
                 if (!isCodecConfig) {
                     val elapsedMs = (android.os.SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
@@ -515,6 +526,12 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
 
             override fun playDecodedAudio(audioData: ShortArray) {
+                // Degraded-only guard: drop stale queued audio (>160ms) after a blackout so
+                // audio stays synced without underrun cascades. Zero overhead on healthy LAN.
+                if (StreamDiagnostics.connectionPoor && MoonBridge.getPendingAudioDuration() > 160) {
+                    StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DISCARDED, audioData.size.toLong())
+                    return
+                }
                 audioSink?.writePcm(audioData)
             }
 

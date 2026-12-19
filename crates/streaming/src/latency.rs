@@ -27,6 +27,14 @@ pub fn video_queue_recovery_due(
     limit != 0 && pending > limit && overload_ms >= 250 && since_refresh_ms >= 2_000
 }
 
+/// Measured cooldown for IDR/PLI keyframe requests so a dying network is never
+/// flooded with an IDR storm. Normal/LAN paths recover faster (1s), while
+/// degraded links enforce a 2.5s cooldown so the previous keyframe can arrive.
+pub fn idr_cooldown_ready(since_last_idr_ms: u64, degraded: bool) -> bool {
+    let min_interval = if degraded { 2_500 } else { 1_000 };
+    since_last_idr_ms >= min_interval
+}
+
 /// Session-local congestion observer. The compatibility protocol negotiates a
 /// fixed bitrate, so recommendations apply to the NEXT connection only.
 /// Observe every three seconds while connected. A stable high WAN RTT alone is
@@ -79,7 +87,10 @@ impl CongestionObserver {
         }
         let inflated =
             rtt.is_some_and(|rtt| rtt > self.baseline_rtt_ms + 30.max(self.baseline_rtt_ms / 2));
-        if poor || inflated {
+        // Extreme degradation guard: only active under severe high RTT + loss or >= 500ms RTT.
+        // Normal / LAN high-bandwidth links never enter this branch.
+        let extreme = (poor && rtt.is_some_and(|r| r >= 300)) || rtt.is_some_and(|r| r >= 500);
+        if poor || inflated || extreme {
             self.bad_windows = (self.bad_windows + 1).min(3);
             self.good_windows = 0;
         } else if rtt.is_some() {
@@ -92,7 +103,11 @@ impl CongestionObserver {
         }
 
         let severe_high_bitrate = active > 30_000 && (poor || rtt.is_some_and(|r| r >= 150));
-        let candidate = if self.bad_windows >= 3 {
+        let candidate = if extreme && self.bad_windows >= 2 {
+            // Emergency fast step-down: keep video alive rather than freezing.
+            let floor = if active > 1_000 { 750 } else { 500 };
+            (active * 40 / 100).max(floor)
+        } else if self.bad_windows >= 3 {
             if severe_high_bitrate {
                 (active / 2).max(15_000)
             } else {
@@ -102,7 +117,14 @@ impl CongestionObserver {
             && active < ceiling
             && (self.recommendation == 0 || self.recommendation >= active)
         {
-            (active + (active / 10).max(250)).min(ceiling)
+            // Hysteresis passed (10 healthy windows): recover faster when far below a
+            // high-bandwidth ceiling, otherwise step up conservatively by 10%.
+            let step = if ceiling > 10_000 && active.saturating_mul(2) <= ceiling {
+                (active / 5).max(500)
+            } else {
+                (active / 10).max(250)
+            };
+            (active + step).min(ceiling)
         } else {
             return None;
         };
@@ -197,5 +219,53 @@ mod tests {
         for _ in 0..4 {
             assert_eq!(floor.observe(500, 500, None, true), None);
         }
+    }
+
+    #[test]
+    fn normal_high_bandwidth_lan_is_completely_untouched() {
+        let mut observer = CongestionObserver::default();
+        // 50 Mbps on healthy 4ms LAN: never triggers emergency drop or throttling.
+        for _ in 0..30 {
+            assert_eq!(observer.observe(50_000, 50_000, Some(4), false), None);
+        }
+        // Small normal burst within queue limit never triggers recovery.
+        assert!(!video_queue_recovery_due(60, 4, 500, 5_000));
+        // Normal LAN IDR cooldown stays fast (1s).
+        assert!(!idr_cooldown_ready(999, false));
+        assert!(idr_cooldown_ready(1_000, false));
+    }
+
+    #[test]
+    fn extreme_degradation_emergency_drops_fast_with_hysteresis_and_idr_cooldown() {
+        let mut observer = CongestionObserver::default();
+        // Establish healthy baseline, then hit extreme RTT (450ms) + poor link.
+        assert_eq!(observer.observe(20_000, 50_000, Some(20), false), None);
+        // 1st extreme window: no reaction yet (ignores single spike).
+        assert_eq!(observer.observe(20_000, 50_000, Some(450), true), None);
+        // 2nd consecutive extreme window: emergency 40% step-down (20 Mbps -> 8 Mbps).
+        assert_eq!(
+            observer.observe(20_000, 50_000, Some(450), true),
+            Some(8_000)
+        );
+
+        // Hysteresis: fluctuating good/bad windows must NOT flap bitrate back up.
+        let mut next_conn = CongestionObserver::default();
+        for _ in 0..5 {
+            assert_eq!(next_conn.observe(8_000, 50_000, Some(25), false), None);
+        }
+        assert_eq!(next_conn.observe(8_000, 50_000, Some(200), true), None);
+        for _ in 0..9 {
+            assert_eq!(next_conn.observe(8_000, 50_000, Some(25), false), None);
+        }
+        // After 10 consecutive healthy windows, recovers smoothly (+20% toward high-bw ceiling).
+        assert_eq!(
+            next_conn.observe(8_000, 50_000, Some(25), false),
+            Some(9_600)
+        );
+
+        // IDR storm cooldown on degraded link: blocks <2.5s, allows >=2.5s.
+        assert!(!idr_cooldown_ready(1_500, true));
+        assert!(!idr_cooldown_ready(2_499, true));
+        assert!(idr_cooldown_ready(2_500, true));
     }
 }

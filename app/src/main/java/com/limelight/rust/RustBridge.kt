@@ -26,6 +26,7 @@ object RustBridge {
     external fun nativeCreateController(profileJson: String, width: Float, height: Float): Long
     external fun nativeVideoQueueLimit(fps: Int): Int
     external fun nativeVideoQueueRecoveryDue(fps: Int, pending: Int, overloadMs: Long, sinceRefreshMs: Long): Boolean
+    external fun nativeIdrCooldownReady(sinceLastIdrMs: Long, degraded: Boolean): Boolean
     external fun nativeObserveCongestion(state: IntArray, activeKbps: Int, ceilingKbps: Int, rttMs: Int, poor: Boolean): Int
     external fun nativeDestroyController(handle: Long)
     external fun nativePointerDownComponent(handle: Long, pointerId: Int, componentId: String, x: Float, y: Float, refW: Short, refH: Short): String
