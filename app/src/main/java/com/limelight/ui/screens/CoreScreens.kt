@@ -101,6 +101,7 @@ fun HomeScreen(
     onQuitRunningApp: (String) -> Unit,
     onUnpairHost: (String) -> Unit,
     onRemoveHost: (String) -> Unit,
+    onEditEndpoints: (String) -> Unit = {},
     onTestNetwork: () -> Unit,
     onOpenStudio: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -144,6 +145,14 @@ fun HomeScreen(
                             actionHost = null
                         },
                         label = { Text("Test Network Connection") },
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            onEditEndpoints(h.id)
+                            actionHost = null
+                        },
+                        label = { Text("Edit LAN / Tailscale IPs") },
                     )
                     FilterChip(
                         selected = false,

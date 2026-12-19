@@ -115,6 +115,19 @@ object RustBridge {
     external fun nativeLoadHostsJson(storePath: String): String
     external fun nativeUpsertHostFromProbe(storePath: String, probeJson: String): Int
     external fun nativeRemoveHost(storePath: String, uuid: String): Int
+    external fun nativeUpdateHostEndpoints(
+        storePath: String,
+        uuid: String,
+        localAddress: String,
+        externalAddress: String,
+    ): Int
+    external fun nativeResolveBestHostEndpoint(
+        localAddress: String,
+        externalAddress: String,
+        fallbackAddress: String,
+        httpPort: Int,
+        timeoutMs: Int,
+    ): String
     external fun nativeTestHostConnectivity(host: String, httpPort: Int, httpsPort: Int): String
     external fun nativeRtspHandshake(host: String, rtspPort: Int): String
     external fun nativeEncodeMultiControllerPacket(

@@ -53,6 +53,10 @@ class MoonlightComposeActivity : ComponentActivity() {
     private val pairingDialogText = mutableStateOf<String?>(null)
     private val networkTestDialogText = mutableStateOf<String?>(null)
 
+    private val editEndpointsHostUuid = mutableStateOf<String?>(null)
+    private val editLocalIpInput = mutableStateOf("")
+    private val editExternalIpInput = mutableStateOf("")
+
     private val showControllerOnlyDialog = mutableStateOf(false)
     private val coHostInput = mutableStateOf("")
     private val coPortInput = mutableStateOf(ControllerOnlyActivity.DEFAULT_PORT.toString())
@@ -91,6 +95,14 @@ class MoonlightComposeActivity : ComponentActivity() {
                 onQuitRunningApp = { hostId -> quitRunningApp(hostId) },
                 onUnpairHost = { hostId -> unpairHost(hostId) },
                 onRemoveHost = { hostId -> removeHost(hostId) },
+                onEditEndpoints = { hostId ->
+                    val h = hostManager.getHost(hostId)
+                    if (h != null) {
+                        editLocalIpInput.value = h.localAddress.orEmpty()
+                        editExternalIpInput.value = h.externalAddress.orEmpty()
+                        editEndpointsHostUuid.value = hostId
+                    }
+                },
                 onTestNetwork = { runRustNetworkTest() },
                 onLandscapeModeChanged = { landscape ->
                     applyOrientationAndFullscreen(landscape)
@@ -167,6 +179,58 @@ class MoonlightComposeActivity : ComponentActivity() {
                     confirmButton = {
                         TextButton(onClick = { networkTestDialogText.value = null }) {
                             Text("Close")
+                        }
+                    },
+                )
+            }
+
+            editEndpointsHostUuid.value?.let { targetUuid ->
+                AlertDialog(
+                    onDismissRequest = { editEndpointsHostUuid.value = null },
+                    title = { Text("Edit LAN & Tailscale IPs") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Moonlight auto-probes LAN first (400ms) and falls back to Tailscale when away. Pairing & UUID stay intact.",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            OutlinedTextField(
+                                value = editLocalIpInput.value,
+                                onValueChange = { editLocalIpInput.value = it },
+                                label = { Text("LAN IP (localAddress)") },
+                                placeholder = { Text("192.168.100.27") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = editExternalIpInput.value,
+                                onValueChange = { editExternalIpInput.value = it },
+                                label = { Text("Tailscale / Remote IP (externalAddress)") },
+                                placeholder = { Text("100.113.74.123") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(
+                            enabled = editLocalIpInput.value.isNotBlank() || editExternalIpInput.value.isNotBlank(),
+                            onClick = {
+                                hostManager.updateHostEndpoints(
+                                    uuid = targetUuid,
+                                    localAddress = editLocalIpInput.value,
+                                    externalAddress = editExternalIpInput.value,
+                                ) { hosts -> runOnUiThread { rebuildHostSummaries(hosts) } }
+                                editEndpointsHostUuid.value = null
+                                Toast.makeText(this@MoonlightComposeActivity, "Updated dual endpoints", Toast.LENGTH_SHORT).show()
+                            },
+                        ) {
+                            Text("Save")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { editEndpointsHostUuid.value = null }) {
+                            Text("Cancel")
                         }
                     },
                 )
@@ -269,7 +333,9 @@ class MoonlightComposeActivity : ComponentActivity() {
                 appendLine("Name: ${h.name}")
                 appendLine("UUID: ${h.uuid}")
                 appendLine("Status: $statusText")
-                appendLine("Address: ${h.address}:${h.httpPort}")
+                appendLine("Active Address: ${h.address}:${h.httpPort}")
+                appendLine("LAN IP: ${h.localAddress ?: "—"}")
+                appendLine("Tailscale / Remote IP: ${h.externalAddress ?: "—"}")
                 appendLine("HTTPS Port: ${h.httpsPort}")
                 appendLine("MAC: ${h.macAddress ?: "Unknown"}")
                 append("Running App ID: ${h.runningGameId}")
@@ -396,6 +462,8 @@ class MoonlightComposeActivity : ComponentActivity() {
         val app = appEntries[appSummary.id] ?: return
         val intent = Intent(this, StreamingActivity::class.java).apply {
             putExtra("Host", host.address)
+            putExtra("LocalAddress", host.localAddress)
+            putExtra("ExternalAddress", host.externalAddress)
             putExtra("Port", host.httpPort)
             putExtra("HttpsPort", host.httpsPort)
             putExtra("AppName", app.title)

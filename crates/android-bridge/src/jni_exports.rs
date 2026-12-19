@@ -782,6 +782,67 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeRemoveHost(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeUpdateHostEndpoints(
+    mut env: JNIEnv,
+    _class: JClass,
+    store_path: JString,
+    uuid: JString,
+    local_address: JString,
+    external_address: JString,
+) -> jint {
+    let (Ok(path_s), Ok(uuid_s), Ok(local_s), Ok(ext_s)) = (
+        env.get_string(&store_path),
+        env.get_string(&uuid),
+        env.get_string(&local_address),
+        env.get_string(&external_address),
+    ) else {
+        return -1;
+    };
+    let path = std::path::Path::new(path_s.to_str().unwrap_or_default());
+    let Ok(mut store) = moonlight_transport::HostStore::load_or_default(path) else {
+        return -2;
+    };
+    let local_opt = Some(local_s.to_str().unwrap_or_default().to_string());
+    let ext_opt = Some(ext_s.to_str().unwrap_or_default().to_string());
+    if !store.update_endpoints(uuid_s.to_str().unwrap_or_default(), local_opt, ext_opt) {
+        return -4;
+    }
+    if store.save(path).is_ok() { 0 } else { -3 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeResolveBestHostEndpoint(
+    mut env: JNIEnv,
+    _class: JClass,
+    local_address: JString,
+    external_address: JString,
+    fallback_address: JString,
+    http_port: jint,
+    timeout_ms: jint,
+) -> jstring {
+    let (Ok(local_s), Ok(ext_s), Ok(fallback_s)) = (
+        env.get_string(&local_address),
+        env.get_string(&external_address),
+        env.get_string(&fallback_address),
+    ) else {
+        return to_jstring(&env, "");
+    };
+    let local = local_s.to_str().unwrap_or_default().trim();
+    let ext = ext_s.to_str().unwrap_or_default().trim();
+    let fallback = fallback_s.to_str().unwrap_or_default().trim();
+    let port = u16::try_from(http_port).unwrap_or(moonlight_transport::DEFAULT_HTTP_PORT);
+    let timeout = std::time::Duration::from_millis(timeout_ms.clamp(100, 3_000) as u64);
+    let chosen = moonlight_transport::resolve_best_endpoint(
+        (!local.is_empty()).then_some(local),
+        (!ext.is_empty()).then_some(ext),
+        fallback,
+        port,
+        timeout,
+    );
+    to_jstring(&env, &chosen)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeTestHostConnectivity(
     mut env: JNIEnv,
     _class: JClass,

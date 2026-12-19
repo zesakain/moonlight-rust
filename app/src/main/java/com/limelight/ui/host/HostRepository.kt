@@ -117,10 +117,65 @@ object HostRepository {
         }
     }
 
+    fun updateHostEndpoints(
+        storePath: String,
+        uuid: String,
+        localAddress: String?,
+        externalAddress: String?,
+    ): Boolean {
+        if (!RustBridge.isNativeLoaded) return false
+        return RustBridge.nativeUpdateHostEndpoints(
+            storePath,
+            uuid,
+            localAddress?.trim().orEmpty(),
+            externalAddress?.trim().orEmpty(),
+        ) == 0
+    }
+
+    /**
+     * Performs a fast probe (default 400ms) on `localAddress:httpPort`.
+     * Selects `localAddress` when reachable on LAN; otherwise falls back automatically
+     * to `externalAddress` (Tailscale/WAN) without throwing.
+     */
+    fun resolveBestEndpoint(
+        localAddress: String?,
+        externalAddress: String?,
+        fallbackAddress: String,
+        httpPort: Int = 47989,
+        timeoutMs: Int = 400,
+    ): String {
+        val local = localAddress?.trim().orEmpty()
+        val ext = externalAddress?.trim().orEmpty()
+        val fb = fallbackAddress.trim()
+        if (local.isEmpty() && ext.isEmpty()) return fb
+        if (RustBridge.isNativeLoaded) {
+            val resolved = RustBridge.nativeResolveBestHostEndpoint(local, ext, fb, httpPort, timeoutMs)
+            if (resolved.isNotBlank()) return resolved
+        }
+        return if (local.isNotEmpty() && isTcpReachable(local, httpPort, timeoutMs)) {
+            local
+        } else {
+            ext.ifEmpty { local.ifEmpty { fb } }
+        }
+    }
+
+    private fun isTcpReachable(host: String, port: Int, timeoutMs: Int): Boolean {
+        return try {
+            java.net.Socket().use { sock ->
+                sock.connect(java.net.InetSocketAddress(host, port), timeoutMs)
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     data class PersistedHost(
         val uuid: String,
         val hostname: String,
         val address: String,
+        val localAddress: String?,
+        val externalAddress: String?,
         val httpPort: Int,
         val httpsPort: Int,
         val macAddress: String?,
@@ -149,6 +204,8 @@ object HostRepository {
                     uuid = obj.getString("uuid"),
                     hostname = obj.optString("hostname", "Sunshine Host"),
                     address = obj.getString("address"),
+                    localAddress = obj.optString("local_address").takeIf { it.isNotBlank() && it != "null" },
+                    externalAddress = obj.optString("external_address").takeIf { it.isNotBlank() && it != "null" },
                     httpPort = obj.optInt("http_port", 47989),
                     httpsPort = obj.optInt("https_port", 47984),
                     macAddress = obj.optString("mac_address").ifBlank { null },

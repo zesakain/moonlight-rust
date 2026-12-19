@@ -16,7 +16,10 @@ pub use controller_client::{
     SessionStats,
 };
 pub use crypto::{SecureChannel, TransportError};
-pub use host_store::{HostRecord, HostStore, HostStoreError};
+pub use host_store::{
+    DEFAULT_LAN_PROBE_TIMEOUT, HostRecord, HostStore, HostStoreError, is_lan_address,
+    is_tailscale_address, resolve_best_endpoint, select_endpoint_with_probe,
+};
 pub use mdns::{DiscoveredHost, MdnsError, discover_gamestream_hosts};
 pub use nvhttp_client::{
     DEFAULT_HTTP_PORT, HostConnectivityReport, HostProbeResult, NvHttpClientError, PortCheckResult,
