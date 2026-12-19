@@ -81,6 +81,10 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     @Volatile
     private var lowBw1080pUnstable = false
     @Volatile
+    private var survivalModeActive = false
+    @Volatile
+    private var survivalRenderIntervalMs = 0L
+    @Volatile
     private var audioResyncUntilMs = 0L
     private var activeStreamWidth: Int = 0
     private var activeStreamHeight: Int = 0
@@ -220,33 +224,58 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         val settings = settingsRepo.readStreamConfig()
         val bandwidthKey = "$hostAddress:$httpPort:$httpsPort"
         val learnedBitrate = if (isControllerOnly) 500 else settingsRepo.learnedBitrate(bandwidthKey, settings)
+        // Strict isolation: Ultra-Low-Bandwidth Survival Mode ONLY activates when manually enabled
+        // or when adaptive bitrate has already fallen into the <=250 kbps emergency zone.
+        val isSurvivalMode = !isControllerOnly && (settings.survivalMode || learnedBitrate <= 250)
         // Strict high-bandwidth isolation: temporary 720p/30fps fallback only applies when
         // user configured 1080p+ <10 Mbps with adaptive bitrate enabled.
-        val use720pFallback = !isControllerOnly && settingsRepo.shouldSuggest720pFallback(bandwidthKey, settings)
+        val use720pFallback = !isControllerOnly && !isSurvivalMode &&
+            settingsRepo.shouldSuggest720pFallback(bandwidthKey, settings)
         val reqWidth = when {
             isControllerOnly -> 640
+            isSurvivalMode -> settings.width.coerceAtMost(1280)
             use720pFallback -> 1280
             else -> settings.width
         }
         val reqHeight = when {
             isControllerOnly -> 360
+            isSurvivalMode -> settings.height.coerceAtMost(720)
             use720pFallback -> 720
             else -> settings.height
         }
         val reqFps = when {
             isControllerOnly -> 30
+            isSurvivalMode -> 15
             use720pFallback -> 30
             else -> settingsRepo.learnedLowBw1080pFps(bandwidthKey, settings)
         }
-        val reqBitrate = learnedBitrate
+        val reqBitrate = if (isSurvivalMode) {
+            if (learnedBitrate <= 250) learnedBitrate.coerceIn(80, 200) else 150
+        } else {
+            learnedBitrate
+        }
         activeStreamWidth = reqWidth
         activeStreamHeight = reqHeight
         activeStreamBitrateKbps = reqBitrate
         lowBw1080pUnstable = false
-        if (use720pFallback) {
+        survivalModeActive = isSurvivalMode
+        survivalRenderIntervalMs = if (isSurvivalMode) {
+            val targetFps = when {
+                reqBitrate <= 100 -> 5L
+                reqBitrate <= 150 -> 10L
+                else -> 15L
+            }
+            1_000L / targetFps
+        } else {
+            0L
+        }
+        if (isSurvivalMode) {
+            StreamDiagnostics.recoveringStatus = "SURVIVAL (${reqBitrate}kbps)"
+            Log.i(TAG, "Ultra-Low-Bandwidth Survival Mode ACTIVE: ${reqWidth}x${reqHeight}@${reqFps} (${reqBitrate}kbps, renderEvery=${survivalRenderIntervalMs}ms, audio paused)")
+        } else if (use720pFallback) {
             Log.i(TAG, "1080p <5Mbps unstable fallback active: temporarily negotiating 1280x720@30fps")
         }
-        val reqPlayAudioOnHost = if (isControllerOnly) true else settings.playAudioOnHost
+        val reqPlayAudioOnHost = if (isControllerOnly || isSurvivalMode) true else settings.playAudioOnHost
 
         AudioMuteState.clientAudioMuted = reqPlayAudioOnHost
         Log.i(
@@ -340,10 +369,12 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                         if (settings.enableHdr) base = base or MoonBridge.VIDEO_FORMAT_H265_MAIN10
                         // 1080p <10 Mbps: prioritize AV1 (if HW decoder exists) > HEVC > H.264.
                         // High-bandwidth (>=10 Mbps) LAN auto negotiation stays unchanged.
-                        if (reqWidth >= 1920 && reqBitrate < 10_000 && hasHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_AV1)) {
+                        if ((isSurvivalMode || (reqWidth >= 1920 && reqBitrate < 10_000)) &&
+                            hasHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_AV1)
+                        ) {
                             base = base or MoonBridge.VIDEO_FORMAT_AV1_MAIN8
-                            if (settings.enableHdr) base = base or MoonBridge.VIDEO_FORMAT_AV1_MAIN10
-                            Log.i(TAG, "1080p <10Mbps: advertising HW AV1 + HEVC priority")
+                            if (settings.enableHdr && !isSurvivalMode) base = base or MoonBridge.VIDEO_FORMAT_AV1_MAIN10
+                            Log.i(TAG, "${if (isSurvivalMode) "Survival <200kbps" else "1080p <10Mbps"}: advertising HW AV1 > HEVC > H.264 priority")
                         }
                         base
                     }
@@ -375,7 +406,11 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 // invalidation or intra-refresh. Do not advertise unsupported
                 // recovery capabilities that can leave the reference chain broken.
                 // 1392B UDP packets on RFC1918 LAN reduce pps by 36% at >30 Mbps; keep 1024B on Tailscale/WAN.
-                val packetSize = if (isLanAddress(hostAddress)) 1392 else 1024
+                val packetSize = when {
+                    isSurvivalMode -> 512
+                    isLanAddress(hostAddress) -> 1392
+                    else -> 1024
+                }
                 Log.i(TAG, "Transport packetSize=$packetSize for host=$hostAddress (bitrate=${reqBitrate}kbps)")
 
                 val videoCapabilities = 0
@@ -470,7 +505,10 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                                 finish()
                             }
                         }
-                    }.also { it.start() }
+                    }.also {
+                        it.survivalRenderIntervalMs = survivalRenderIntervalMs
+                        it.start()
+                    }
                     0
                 } catch (e: Exception) {
                     Log.e(TAG, "MediaCodecVideoSink setup failed", e)
@@ -518,17 +556,18 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                         return MoonBridge.DR_NEED_IDR
                     }
                 }
-                val lowBwUnstable = lowBw1080pUnstable
-                val effectiveQueueLimit = if (lowBwUnstable) {
-                    try {
+                val survival = survivalModeActive
+                val lowBwUnstable = !survival && lowBw1080pUnstable
+                val effectiveQueueLimit = when {
+                    survival -> 2
+                    lowBwUnstable -> try {
                         RustBridge.nativeVideoQueueLimitForStream(
                             decoderFps, activeStreamWidth, activeStreamHeight, activeStreamBitrateKbps, true,
                         )
                     } catch (_: UnsatisfiedLinkError) {
                         queueLimit
                     }
-                } else {
-                    queueLimit
+                    else -> queueLimit
                 }
                 if (!isCodecConfig && !isKey && effectiveQueueLimit > 0) {
                     val pending = MoonBridge.getPendingVideoFrames()
@@ -536,13 +575,13 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                         if (overloadedSince == 0L) overloadedSince = now
                         val sinceRefresh = if (lastRefresh == 0L) Long.MAX_VALUE else now - lastRefresh
                         val recover = try {
-                            if (lowBwUnstable) {
-                                RustBridge.nativeVideoQueueRecoveryDueForStream(
+                            when {
+                                survival -> (now - overloadedSince) >= 150L && sinceRefresh >= 6_000L
+                                lowBwUnstable -> RustBridge.nativeVideoQueueRecoveryDueForStream(
                                     decoderFps, pending, now - overloadedSince, sinceRefresh,
                                     activeStreamWidth, activeStreamHeight, activeStreamBitrateKbps, true,
                                 )
-                            } else {
-                                RustBridge.nativeVideoQueueRecoveryDue(
+                                else -> RustBridge.nativeVideoQueueRecoveryDue(
                                     decoderFps, pending, now - overloadedSince, sinceRefresh,
                                 )
                             }
@@ -570,15 +609,15 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 if (!ok) {
                     val sinceLastIdr = if (lastRefresh == 0L) Long.MAX_VALUE else now - lastRefresh
                     val canRequestIdr = try {
-                        if (lowBwUnstable) {
-                            RustBridge.nativeIdrCooldownReadyForStream(
+                        when {
+                            survival -> sinceLastIdr >= 6_000L
+                            lowBwUnstable -> RustBridge.nativeIdrCooldownReadyForStream(
                                 sinceLastIdr, true, activeStreamWidth, activeStreamHeight, activeStreamBitrateKbps,
                             )
-                        } else {
-                            RustBridge.nativeIdrCooldownReady(sinceLastIdr, StreamDiagnostics.connectionPoor)
+                            else -> RustBridge.nativeIdrCooldownReady(sinceLastIdr, StreamDiagnostics.connectionPoor)
                         }
                     } catch (_: UnsatisfiedLinkError) {
-                        sinceLastIdr >= if (lowBwUnstable) 3_000L else if (StreamDiagnostics.connectionPoor) 2_500L else 1_000L
+                        sinceLastIdr >= if (survival) 6_000L else if (lowBwUnstable) 3_000L else if (StreamDiagnostics.connectionPoor) 2_500L else 1_000L
                     }
                     if (canRequestIdr) {
                         lastRefresh = now
@@ -798,6 +837,7 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         congestionMonitor?.let { congestionHandler.removeCallbacks(it) }
         val state = IntArray(4)
         val lowBwHint = IntArray(3)
+        val survivalPlan = IntArray(6)
         val monitor = object : Runnable {
             override fun run() {
                 if (!connected || streamStopped.get()) return
@@ -852,6 +892,30 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                             TAG,
                             "1080p <10Mbps policy: burstBitrate=${burstBitrate}kbps targetFps=$targetFps suggest720p=$suggest720p (rtt=${rtt}ms jitter=${jitter}ms)",
                         )
+                    }
+                }
+                // Strict isolation: evaluate Survival Mode (<200-250 kbps) ONLY when <=500 kbps or manual survival.
+                if (activeKbps <= 500 || settings.survivalMode) {
+                    val hasSurvival = try {
+                        RustBridge.nativeEvaluateSurvivalPlan(
+                            survivalPlan, activeKbps, rtt, jitter,
+                            StreamDiagnostics.connectionPoor, state[1], state[2], settings.survivalMode,
+                        )
+                    } catch (_: UnsatisfiedLinkError) {
+                        false
+                    }
+                    if (hasSurvival) {
+                        val survBitrate = survivalPlan[0]
+                        val survRenderMs = survivalPlan[2].toLong()
+                        val pauseAudio = survivalPlan[3] != 0
+                        if (survBitrate > 0) {
+                            settingsRepo.saveLearnedBitrate(bandwidthKey, settings, survBitrate)
+                            StreamDiagnostics.nextBitrateKbps = survBitrate
+                        }
+                        if (survivalModeActive) {
+                            videoSink?.survivalRenderIntervalMs = survRenderMs
+                            if (pauseAudio) AudioMuteState.clientAudioMuted = true
+                        }
                     }
                 }
                 congestionHandler.postDelayed(this, 3000L)

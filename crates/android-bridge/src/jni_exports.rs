@@ -156,6 +156,48 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeEvaluate1080pLow
 }
 
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeEvaluateSurvivalPlan(
+    env: JNIEnv,
+    _class: JClass,
+    out_plan: JIntArray,
+    active_kbps: jint,
+    rtt_ms: jint,
+    jitter_ms: jint,
+    poor: jboolean,
+    bad_windows: jint,
+    good_windows: jint,
+    manual_survival: jboolean,
+) -> jboolean {
+    if env.get_array_length(&out_plan).ok() != Some(6) {
+        return 0;
+    }
+    let Some(plan) = moonlight_streaming::latency::evaluate_survival_plan(
+        active_kbps.max(0) as u32,
+        u32::try_from(rtt_ms).ok(),
+        u32::try_from(jitter_ms).ok(),
+        poor != 0,
+        bad_windows.max(0) as u32,
+        good_windows.max(0) as u32,
+        manual_survival != 0,
+    ) else {
+        return 0;
+    };
+    let packed = [
+        plan.next_bitrate_kbps as i32,
+        plan.target_fps as i32,
+        plan.min_render_interval_ms as i32,
+        i32::from(plan.pause_client_audio),
+        plan.packet_size_bytes as i32,
+        plan.idr_cooldown_ms as i32,
+    ];
+    if env.set_int_array_region(&out_plan, 0, &packed).is_err() {
+        return 0;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeObserveCongestion(
     env: JNIEnv,
     _class: JClass,

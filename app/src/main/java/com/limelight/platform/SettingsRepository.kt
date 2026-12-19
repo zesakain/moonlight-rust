@@ -23,6 +23,7 @@ class SettingsRepository(context: Context) {
         val enableHdr: Boolean = false,
         val enablePerfOverlay: Boolean = false,
         val adaptiveBitrate: Boolean = true,
+        val survivalMode: Boolean = false,
     )
 
     fun readStreamConfig(): StreamConfig {
@@ -37,6 +38,7 @@ class SettingsRepository(context: Context) {
         val enableHdr = prefs.getBoolean("checkbox_enable_hdr", false)
         val enablePerfOverlay = prefs.getBoolean("checkbox_enable_perf_overlay", false)
         val adaptiveBitrate = prefs.getBoolean("adaptive_bitrate", true)
+        val survivalMode = prefs.getBoolean("checkbox_survival_mode", false)
         return StreamConfig(
             width = width,
             height = height,
@@ -47,6 +49,7 @@ class SettingsRepository(context: Context) {
             enableHdr = enableHdr,
             enablePerfOverlay = enablePerfOverlay,
             adaptiveBitrate = adaptiveBitrate,
+            survivalMode = survivalMode,
         )
     }
 
@@ -72,16 +75,24 @@ class SettingsRepository(context: Context) {
         val key = bandwidthKey(host, config)
         val age = System.currentTimeMillis() - bandwidthPrefs.getLong("$key:time", 0)
         if (age !in 0..86_400_000L) return config.bitrateKbps
-        return bandwidthPrefs.getInt(key, config.bitrateKbps).coerceIn(500, config.bitrateKbps)
+        val stored = bandwidthPrefs.getInt(key, config.bitrateKbps)
+        // Unlock 80 kbps floor ONLY when Survival Mode is enabled or already learned <= 250 kbps.
+        val minFloor = if (config.survivalMode || stored <= 250) 80 else 500
+        return stored.coerceIn(minFloor, config.bitrateKbps)
     }
 
     fun saveLearnedBitrate(host: String, config: StreamConfig, bitrate: Int) {
         if (!prefs.getBoolean("adaptive_bitrate", true)) return
         val key = bandwidthKey(host, config)
+        val minFloor = if (config.survivalMode || bitrate <= 250) 80 else 500
         bandwidthPrefs.edit()
-            .putInt(key, bitrate.coerceIn(500, config.bitrateKbps))
+            .putInt(key, bitrate.coerceIn(minFloor, config.bitrateKbps))
             .putLong("$key:time", System.currentTimeMillis())
             .apply()
+    }
+
+    fun setSurvivalMode(enabled: Boolean) {
+        prefs.edit().putBoolean("checkbox_survival_mode", enabled).apply()
     }
 
     fun setAdaptiveBitrate(enabled: Boolean, reset: Boolean = false) {

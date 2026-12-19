@@ -195,6 +195,108 @@ pub fn evaluate_1080p_low_bw_hint(
     })
 }
 
+/// Bitrate ceiling (kbps) for automatic Ultra-Low-Bandwidth Survival Mode.
+/// Any stream above 250 kbps (unless manually opted in) is strictly isolated.
+pub const SURVIVAL_THRESHOLD_KBPS: u32 = 250;
+
+/// Absolute minimum bitrate floor (kbps) unlocked ONLY in Survival Mode.
+pub const SURVIVAL_MIN_BITRATE_KBPS: u32 = 80;
+
+/// Default target bitrate (kbps) when entering 720p Survival Mode.
+pub const SURVIVAL_DEFAULT_BITRATE_KBPS: u32 = 150;
+
+/// Strict IDR cooldown (ms) in Survival Mode so a single 720p I-frame burst
+/// does not saturate a <200 kbps pipe for multiple seconds.
+pub const SURVIVAL_IDR_COOLDOWN_MS: u64 = 6_000;
+
+/// Tight maximum queue limit in Survival Mode (zero backlog tolerance).
+pub const SURVIVAL_QUEUE_LIMIT: u32 = 2;
+
+/// Strict isolation guard for Ultra-Low-Bandwidth Survival Mode (<200-250 kbps).
+/// Always returns `false` for normal/LAN (>10 Mbps) and 1080p <10 Mbps streams
+/// unless `manual_survival` is explicitly enabled.
+pub fn is_survival_mode_active(bitrate_kbps: u32, manual_survival: bool) -> bool {
+    manual_survival || (bitrate_kbps > 0 && bitrate_kbps <= SURVIVAL_THRESHOLD_KBPS)
+}
+
+/// Strict IDR cooldown check for Survival Mode (6.0s minimum between requests).
+pub fn survival_idr_cooldown_ready(since_last_idr_ms: u64) -> bool {
+    since_last_idr_ms >= SURVIVAL_IDR_COOLDOWN_MS
+}
+
+/// Runtime survival plan for 720p <200 kbps extreme degradation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurvivalPlan {
+    /// Target bitrate in kbps (80..=250, unlocked below the normal 500 kbps floor).
+    pub next_bitrate_kbps: u32,
+    /// Collapsed FPS cadence (5, 10, or 15 fps) so each frame gets adequate bits.
+    pub target_fps: u32,
+    /// Minimum ms between rendered frames on the client (`latest-frame-wins` pacing).
+    pub min_render_interval_ms: u32,
+    /// Mute/pause client audio so Opus stereo doesn't consume 35-50% of a <200 kbps pipe.
+    pub pause_client_audio: bool,
+    /// Compact UDP payload size (512B) to reduce fragmentation & FEC overhead.
+    pub packet_size_bytes: u32,
+    /// Strict IDR cooldown (ms) to prevent I-frame storms.
+    pub idr_cooldown_ms: u64,
+}
+
+/// Evaluates Ultra-Low-Bandwidth Survival Mode (<200-250 kbps).
+///
+/// Strictly returns `None` for any healthy/LAN (>10 Mbps) or 1080p <10 Mbps stream
+/// (`active_kbps > 500` and `!manual_survival`).
+pub fn evaluate_survival_plan(
+    active_kbps: u32,
+    rtt_ms: Option<u32>,
+    jitter_ms: Option<u32>,
+    poor: bool,
+    bad_windows: u32,
+    good_windows: u32,
+    manual_survival: bool,
+) -> Option<SurvivalPlan> {
+    let already_in_survival = is_survival_mode_active(active_kbps, manual_survival);
+    let collapsed_below_500 = active_kbps > 0 && active_kbps <= 500 && poor && bad_windows >= 3;
+    if !already_in_survival && !collapsed_below_500 {
+        return None;
+    }
+
+    let severe_jitter = rtt_ms.is_some_and(|r| r >= 400) || jitter_ms.is_some_and(|j| j >= 80);
+
+    let next_bitrate = if manual_survival && active_kbps > SURVIVAL_THRESHOLD_KBPS {
+        SURVIVAL_DEFAULT_BITRATE_KBPS
+    } else if collapsed_below_500 && active_kbps > SURVIVAL_THRESHOLD_KBPS {
+        if severe_jitter {
+            120
+        } else {
+            SURVIVAL_DEFAULT_BITRATE_KBPS
+        }
+    } else if (poor || severe_jitter) && bad_windows >= 2 {
+        (active_kbps * 70 / 100).clamp(SURVIVAL_MIN_BITRATE_KBPS, SURVIVAL_THRESHOLD_KBPS)
+    } else if !manual_survival && !poor && good_windows >= 10 {
+        // Conservative hysteresis recovery (+30%) once stable for 10 consecutive windows.
+        (active_kbps * 130 / 100).clamp(SURVIVAL_MIN_BITRATE_KBPS, 500)
+    } else {
+        active_kbps.clamp(SURVIVAL_MIN_BITRATE_KBPS, SURVIVAL_THRESHOLD_KBPS)
+    };
+
+    let target_fps = if next_bitrate <= 100 {
+        5
+    } else if next_bitrate <= 150 {
+        10
+    } else {
+        15
+    };
+
+    Some(SurvivalPlan {
+        next_bitrate_kbps: next_bitrate,
+        target_fps,
+        min_render_interval_ms: 1_000 / target_fps,
+        pause_client_audio: next_bitrate <= SURVIVAL_THRESHOLD_KBPS,
+        packet_size_bytes: 512,
+        idr_cooldown_ms: SURVIVAL_IDR_COOLDOWN_MS,
+    })
+}
+
 /// Session-local congestion observer. The compatibility protocol negotiates a
 /// fixed bitrate, so recommendations apply to the NEXT connection only.
 /// Observe every three seconds while connected. A stable high WAN RTT alone is
@@ -529,5 +631,59 @@ mod tests {
             evaluate_1080p_low_bw_hint(1920, 1080, 60, 8_000, Some(18), Some(5), false, 0, 5),
             None
         );
+    }
+
+    #[test]
+    fn survival_mode_720p_sub_200kbps_unlocks_floor_collapses_fps_pauses_audio_and_strict_idr() {
+        // Automatic entry when 500 kbps floor is STILL congested for 3 bad windows.
+        let entry = evaluate_survival_plan(500, Some(450), Some(90), true, 3, 0, false)
+            .expect("must unlock survival mode below 500 kbps floor");
+        assert_eq!(entry.next_bitrate_kbps, 120);
+        assert_eq!(entry.target_fps, 10);
+        assert_eq!(entry.min_render_interval_ms, 100);
+        assert!(entry.pause_client_audio);
+        assert_eq!(entry.packet_size_bytes, 512);
+        assert_eq!(entry.idr_cooldown_ms, 6_000);
+
+        // Further degradation at 120 kbps drops safely to 84 kbps (floor 80 kbps) & 5 FPS.
+        let deep = evaluate_survival_plan(120, Some(500), Some(110), true, 2, 0, false)
+            .expect("must step down below 120 kbps toward 80 kbps floor");
+        assert_eq!(deep.next_bitrate_kbps, 84);
+        assert_eq!(deep.target_fps, 5);
+        assert_eq!(deep.min_render_interval_ms, 200);
+        assert!(deep.pause_client_audio);
+
+        // Floor never drops below 80 kbps.
+        let floor = evaluate_survival_plan(90, Some(600), Some(120), true, 3, 0, false)
+            .expect("must clamp cleanly at 80 kbps floor");
+        assert_eq!(floor.next_bitrate_kbps, SURVIVAL_MIN_BITRATE_KBPS);
+
+        // Strict 6.0s IDR cooldown blocks bursts <6s and allows >=6s.
+        assert!(!survival_idr_cooldown_ready(3_000));
+        assert!(!survival_idr_cooldown_ready(5_999));
+        assert!(survival_idr_cooldown_ready(6_000));
+
+        // Conservative recovery after 10 consecutive healthy windows (+30%).
+        let recover = evaluate_survival_plan(150, Some(30), Some(5), false, 0, 10, false)
+            .expect("must recover conservatively after 10 good windows");
+        assert_eq!(recover.next_bitrate_kbps, 195);
+        assert_eq!(recover.target_fps, 15);
+    }
+
+    #[test]
+    fn survival_mode_is_completely_isolated_from_lan_and_1080p_streams() {
+        for kbps in [1_500u32, 6_000, 10_000, 50_000] {
+            assert!(!is_survival_mode_active(kbps, false));
+            assert_eq!(
+                evaluate_survival_plan(kbps, Some(500), Some(100), true, 3, 0, false),
+                None
+            );
+        }
+        // Manual survival opt-in activates cleanly even from a high configured bitrate.
+        let manual = evaluate_survival_plan(15_000, Some(20), Some(2), false, 0, 0, true)
+            .expect("manual survival must activate cleanly");
+        assert_eq!(manual.next_bitrate_kbps, SURVIVAL_DEFAULT_BITRATE_KBPS);
+        assert_eq!(manual.target_fps, 10);
+        assert!(manual.pause_client_audio);
     }
 }

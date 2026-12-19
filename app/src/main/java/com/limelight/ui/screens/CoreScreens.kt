@@ -440,6 +440,7 @@ fun SettingsScreen(
     var enableHdr by remember { mutableStateOf(prefs.getBoolean("checkbox_enable_hdr", false)) }
     var perfOverlay by remember { mutableStateOf(prefs.getBoolean("checkbox_enable_perf_overlay", false)) }
     var adaptiveBitrate by remember { mutableStateOf(prefs.getBoolean("adaptive_bitrate", true)) }
+    var survivalMode by remember { mutableStateOf(prefs.getBoolean("checkbox_survival_mode", false)) }
     var activeSummary by remember {
         val cfg = settingsRepo.readStreamConfig()
         mutableStateOf("${cfg.width}×${cfg.height} @ ${cfg.fps} FPS · ${cfg.bitrateKbps / 1000f} Mbps · ${cfg.videoCodec.uppercase()}")
@@ -597,6 +598,14 @@ fun SettingsScreen(
                         adaptiveBitrate = it
                         settingsRepo.setAdaptiveBitrate(it)
                     }
+                    SettingToggleRow(
+                        "Survival Mode (<200 Kbps)",
+                        "Emergency 720p 5–15 FPS (~150 Kbps), pauses client audio & prioritizes AV1/HEVC",
+                        survivalMode,
+                    ) {
+                        survivalMode = it
+                        settingsRepo.setSurvivalMode(it)
+                    }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
@@ -609,7 +618,9 @@ fun SettingsScreen(
                                 enableHdr = false
                                 perfOverlay = false
                                 adaptiveBitrate = true
+                                survivalMode = false
                                 settingsRepo.setAdaptiveBitrate(true, reset = true)
+                                settingsRepo.setSurvivalMode(false)
                                 prefs.edit()
                                     .putString("list_resolution", "1280x720")
                                     .putString("list_fps", "60")

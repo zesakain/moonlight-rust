@@ -35,6 +35,12 @@ class MediaCodecVideoSink(
      * Defaults to false so normal/LAN behavior is 100% untouched.
      */
     @Volatile var networkRecovering: Boolean = false
+    /**
+     * Client-side latest-frame-wins render interval (ms) for Ultra-Low-Bandwidth Survival Mode
+     * (e.g., 66-200 ms for 5-15 FPS). Zero (default) disables pacing for zero LAN/normal overhead.
+     */
+    @Volatile var survivalRenderIntervalMs: Long = 0L
+    private var lastSurvivalRenderMs = 0L
     private var codec: MediaCodec? = null
     private val bufferInfo = MediaCodec.BufferInfo()
     private var outputThread: Thread? = null
@@ -211,9 +217,9 @@ class MediaCodecVideoSink(
 
     private fun drainOutputs(decoder: MediaCodec) {
         var pendingIdx = -1
-        // On 1080p <10 Mbps unstable links, drain deeper (16) so latest-frame-wins
+        // On 1080p <10 Mbps unstable or Survival Mode, drain deeper (16) so latest-frame-wins
         // discards any accumulated burst backlog; LAN/high-bw stays at 8.
-        val maxDrain = if (lowBw1080pUnstableMode) 16 else 8
+        val maxDrain = if (lowBw1080pUnstableMode || survivalRenderIntervalMs > 0L) 16 else 8
         try {
             repeat(maxDrain) {
                 if (stopped) return@repeat
@@ -240,21 +246,30 @@ class MediaCodecVideoSink(
                 if (stopped) {
                     decoder.releaseOutputBuffer(pendingIdx, false)
                 } else {
-                    // RTP receive timestamps need not share Surface's clock.
-                    // Explicitly display immediately, never schedule by those PTS.
-                    decoder.releaseOutputBuffer(pendingIdx, System.nanoTime())
-                    val renderedAt = SystemClock.elapsedRealtime()
-                    lastProgressMs = renderedAt
-                    if (fallbackUsed) {
-                        if (healthyRenderStartMs == 0L) {
-                            healthyRenderStartMs = renderedAt
-                        } else if (renderedAt - healthyRenderStartMs >= 30_000L) {
-                            // Sustained healthy rendering resets recovery budget for long sessions.
-                            fallbackUsed = false
-                            healthyRenderStartMs = 0L
+                    val minInterval = survivalRenderIntervalMs
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (minInterval > 0L && lastSurvivalRenderMs != 0L && nowMs - lastSurvivalRenderMs < minInterval) {
+                        // Survival Mode FPS collapse (5-15 FPS): skip intermediate frames without blocking decoder.
+                        decoder.releaseOutputBuffer(pendingIdx, false)
+                        lastProgressMs = nowMs
+                        StreamDiagnostics.inc(StreamDiagnostics.Counter.VIDEO_STALE_OUTPUTS)
+                    } else {
+                        // RTP receive timestamps need not share Surface's clock.
+                        // Explicitly display immediately, never schedule by those PTS.
+                        decoder.releaseOutputBuffer(pendingIdx, System.nanoTime())
+                        lastProgressMs = nowMs
+                        if (minInterval > 0L) lastSurvivalRenderMs = nowMs
+                        if (fallbackUsed) {
+                            if (healthyRenderStartMs == 0L) {
+                                healthyRenderStartMs = nowMs
+                            } else if (nowMs - healthyRenderStartMs >= 30_000L) {
+                                // Sustained healthy rendering resets recovery budget for long sessions.
+                                fallbackUsed = false
+                                healthyRenderStartMs = 0L
+                            }
                         }
+                        StreamDiagnostics.recordRenderedFrame()
                     }
-                    StreamDiagnostics.recordRenderedFrame()
                 }
             }
         }

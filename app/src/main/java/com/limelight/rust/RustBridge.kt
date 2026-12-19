@@ -63,6 +63,16 @@ object RustBridge {
         badWindows: Int,
         goodWindows: Int,
     ): Boolean
+    external fun nativeEvaluateSurvivalPlan(
+        outPlan: IntArray,
+        activeKbps: Int,
+        rttMs: Int,
+        jitterMs: Int,
+        poor: Boolean,
+        badWindows: Int,
+        goodWindows: Int,
+        manualSurvival: Boolean,
+    ): Boolean
     external fun nativeObserveCongestion(state: IntArray, activeKbps: Int, ceilingKbps: Int, rttMs: Int, poor: Boolean): Int
     external fun nativeRecoveryObserve(
         state: IntArray,
