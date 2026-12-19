@@ -1,0 +1,205 @@
+package com.limelight.platform
+
+import android.util.Log
+import com.limelight.nvstream.jni.MoonBridge
+import java.util.concurrent.ConcurrentLinkedDeque
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Structured runtime diagnostics for the streaming session (input + audio + lifecycle).
+ *
+ * Every pipeline stage increments its own counter so a silent drop can be located without a
+ * debugger: touch → generated events → Rust packets → sink availability → JNI call → native queue
+ * → audio decode → PCM delivery → AudioTrack write.
+ *
+ * Nothing here records keys, certificates, tokens or other session secrets.
+ */
+object StreamDiagnostics {
+    const val TAG = "MoonlightDiag"
+
+    enum class Counter(val label: String) {
+        // Input pipeline
+        TOUCH_EVENTS("touch events received"),
+        INPUT_EVENTS_GENERATED("input events generated (dispatcher)"),
+        RUST_PACKETS("rust dispatch packets produced"),
+        SINK_AVAILABLE("input sink available"),
+        SINK_UNAVAILABLE_DROPS("packets DROPPED (sink unavailable)"),
+        JNI_INPUT_CALLS("JNI input calls executed"),
+        JNI_INPUT_ERRORS("JNI input calls that threw"),
+        RUST_ENGINE_FALLBACKS("Rust engine unavailable → Kotlin fallback"),
+        // Audio pipeline
+        AUDIO_SETUP_CALLS("audio setup() calls"),
+        AUDIO_SETUP_FAILURES("audio setup() failures"),
+        AUDIO_PCM_CALLBACKS("PCM callbacks from native decoder"),
+        AUDIO_SAMPLES_DELIVERED("PCM samples delivered to sink"),
+        AUDIO_MUTED_DROPS("PCM callbacks dropped (muted)"),
+        AUDIO_TRACK_WRITES("AudioTrack write() calls"),
+        AUDIO_PARTIAL_WRITES("AudioTrack partial writes"),
+        AUDIO_WRITE_ERRORS("AudioTrack write() errors"),
+        AUDIO_SAMPLES_WRITTEN("samples accepted by AudioTrack"),
+        AUDIO_SAMPLES_DISCARDED("samples discarded (buffer full)"),
+        // Lifecycle
+        STATE_TRANSITIONS("session state transitions"),
+    }
+
+    private val counters = Counter.values().associateWith { AtomicLong(0) }
+    private val transitions = ConcurrentLinkedDeque<String>()
+    private val lastLogMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    var sessionState: String = "IDLE"
+        private set
+
+    @Volatile
+    var audioTrackInfo: String = "none"
+
+    // Live video & network metrics for the in-stream Performance Overlay
+    @Volatile var videoWidth: Int = 0
+    @Volatile var videoHeight: Int = 0
+    @Volatile var videoTargetFps: Int = 0
+    @Volatile var videoBitrateKbps: Int = 0
+    @Volatile var videoCodecName: String = "—"
+    @Volatile var hdrActive: Boolean = false
+    @Volatile var connectionPoor: Boolean = false
+    @Volatile var idrRequests: Int = 0
+    @Volatile var liveFps: Int = 0
+    @Volatile var lastDecodeMs: Float = 0f
+
+    private var frameWindowStartMs = 0L
+    private var frameWindowCount = 0
+
+    fun recordVideoConfig(width: Int, height: Int, targetFps: Int, bitrateKbps: Int, codec: String, hdr: Boolean) {
+        videoWidth = width
+        videoHeight = height
+        videoTargetFps = targetFps
+        videoBitrateKbps = bitrateKbps
+        videoCodecName = codec
+        hdrActive = hdr
+    }
+
+    fun recordVideoFrame(decodeDurationMs: Float) {
+        lastDecodeMs = decodeDurationMs
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (frameWindowStartMs == 0L) {
+            frameWindowStartMs = now
+            frameWindowCount = 1
+            return
+        }
+        frameWindowCount++
+        val elapsed = now - frameWindowStartMs
+        if (elapsed >= 1000L) {
+            liveFps = ((frameWindowCount * 1000L) / elapsed).toInt()
+            frameWindowStartMs = now
+            frameWindowCount = 0
+        }
+    }
+
+    fun perfOverlayText(): String {
+        val isLive = sessionState == "CONNECTED"
+        val rttPacked = if (isLive) {
+            try { MoonBridge.getEstimatedRttInfo() } catch (_: Throwable) { -1L }
+        } else {
+            -1L
+        }
+        val rttText = if (rttPacked >= 0L) {
+            val rtt = (rttPacked ushr 32).toInt()
+            val jitter = (rttPacked and 0xFFFF_FFFFL).toInt()
+            "${rtt}ms (±${jitter}ms)"
+        } else {
+            "—"
+        }
+        val pending = if (isLive) {
+            try { MoonBridge.getPendingVideoFrames() } catch (_: Throwable) { 0 }
+        } else {
+            0
+        }
+        val hdrTag = if (hdrActive) " HDR" else ""
+        val netTag = if (connectionPoor) " ⚠POOR" else ""
+        val fpsPart = if (videoTargetFps > 0) "$liveFps/$videoTargetFps FPS" else "$liveFps FPS"
+        val resPart = if (videoWidth > 0) "${videoWidth}×${videoHeight}" else "—"
+        val mbps = videoBitrateKbps / 1000f
+        return "$resPart · $fpsPart · $videoCodecName$hdrTag$netTag\n" +
+            "Bitrate: ${"%.1f".format(mbps)} Mbps · RTT: $rttText · Dec: ${"%.1f".format(lastDecodeMs)}ms · Q: $pending · IDR: $idrRequests"
+    }
+
+    fun inc(counter: Counter, by: Long = 1L) {
+        counters.getValue(counter).addAndGet(by)
+    }
+
+    fun get(counter: Counter): Long = counters.getValue(counter).get()
+
+    fun reset() {
+        counters.values.forEach { it.set(0) }
+        transitions.clear()
+        sessionState = "IDLE"
+        audioTrackInfo = "none"
+        videoWidth = 0
+        videoHeight = 0
+        videoTargetFps = 0
+        videoBitrateKbps = 0
+        videoCodecName = "—"
+        hdrActive = false
+        connectionPoor = false
+        idrRequests = 0
+        liveFps = 0
+        lastDecodeMs = 0f
+        frameWindowStartMs = 0L
+        frameWindowCount = 0
+    }
+
+    fun transition(state: String, detail: String = "") {
+        sessionState = state
+        inc(Counter.STATE_TRANSITIONS)
+        val line = "${System.currentTimeMillis() % 100_000_000}ms $state ${detail}".trim()
+        transitions.addLast(line)
+        while (transitions.size > 40) transitions.pollFirst()
+        Log.i(TAG, "session state -> $state $detail")
+    }
+
+    /** Logs at most once per [intervalMs] per [key] to keep Logcat usable under 1 kHz input. */
+    fun warnRateLimited(key: String, message: String, intervalMs: Long = 2000L) {
+        val now = System.currentTimeMillis()
+        val prev = lastLogMs[key] ?: 0L
+        if (now - prev >= intervalMs) {
+            lastLogMs[key] = now
+            Log.w(TAG, message)
+        }
+    }
+
+    /** Native-side counters kept by `simplejni.c` / `callbacks.c`. Empty if the .so lacks them. */
+    fun nativeSnapshot(): Map<String, Long> {
+        return try {
+            val raw = MoonBridge.getNativeDiagnostics()
+            val names = arrayOf(
+                "native input calls", "native input accepted (queued for network)",
+                "native input rejected", "native audio packets decoded",
+                "native audio decode failures", "native audio PCM callbacks",
+                "native audio last decoded frame bytes",
+            )
+            names.indices.filter { it < raw.size }.associate { names[it] to raw[it] }
+        } catch (_: Throwable) {
+            emptyMap()
+        }
+    }
+
+    fun snapshotText(): String = buildString {
+        appendLine("Session state: $sessionState")
+        appendLine("AudioTrack: $audioTrackInfo")
+        appendLine("-- Kotlin counters --")
+        for (c in Counter.values()) appendLine("${c.label}: ${get(c)}")
+        val nat = nativeSnapshot()
+        if (nat.isNotEmpty()) {
+            appendLine("-- Native counters --")
+            for ((k, v) in nat) appendLine("$k: $v")
+        }
+        if (transitions.isNotEmpty()) {
+            appendLine("-- Recent transitions --")
+            transitions.forEach { appendLine(it) }
+        }
+    }
+
+    fun dumpToLogcat(reason: String) {
+        Log.i(TAG, "=== diagnostics ($reason) ===")
+        snapshotText().lineSequence().filter { it.isNotBlank() }.forEach { Log.i(TAG, it) }
+    }
+}

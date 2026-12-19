@@ -2,7 +2,8 @@ package com.limelight.ui.controller
 
 import android.content.Context
 import android.preference.PreferenceManager
-import com.limelight.binding.audio.AndroidAudioRenderer
+import com.limelight.platform.AudioMuteState
+import com.limelight.platform.StreamTouchpadController
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -25,6 +26,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Gamepad
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.FilterChip
@@ -53,6 +55,7 @@ import com.limelight.rust.BuiltinProfiles
 import com.limelight.rust.ComponentKind
 import com.limelight.rust.ComponentShape
 import com.limelight.rust.ControllerMaterialPreset
+import com.limelight.rust.ControllerProfileJson
 import com.limelight.rust.ControllerProfileSpec
 import com.limelight.rust.VirtualComponentSpec
 import com.limelight.ui.shaders.lunarGlassSurface
@@ -68,28 +71,20 @@ private const val PREFS_NAME = "moonlight_rust_controller_layouts"
 
 private fun saveCustomProfile(context: Context, profile: ControllerProfileSpec) {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    val arr = JSONArray()
-    for (c in profile.components) {
-        arr.put(
-            JSONObject().apply {
-                put("id", c.id)
-                put("kind", c.kind.name)
-                put("label", c.label)
-                put("x", c.x.toDouble())
-                put("y", c.y.toDouble())
-                put("width", c.width.toDouble())
-                put("height", c.height.toDouble())
-                put("shape", c.shape.name)
-                put("bindingSummary", c.bindingSummary)
-                put("isToggle", c.isToggle)
-            }
-        )
-    }
-    prefs.edit().putString("layout_${profile.id}", arr.toString()).apply()
+    prefs.edit()
+        .putString("layout_v2_${profile.id}", ControllerProfileJson.toRustJson(profile))
+        .putString("active_profile_id", profile.id)
+        .apply()
 }
 
 private fun loadCustomProfile(context: Context, base: ControllerProfileSpec): ControllerProfileSpec {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    // Prefer schema v2 (explicit Rust bindings); fall back to legacy layout arrays if present.
+    prefs.getString("layout_v2_${base.id}", null)?.let { v2 ->
+        runCatching { ControllerProfileJson.fromJson(v2) }
+            .onSuccess { if (it.components.isNotEmpty()) return it }
+            .onFailure { android.util.Log.w("MoonlightRust", "Failed to load profile v2 ${base.id}: ${it.message}") }
+    }
     val raw = prefs.getString("layout_${base.id}", null) ?: return base
     return try {
         val arr = JSONArray(raw)
@@ -112,18 +107,26 @@ private fun loadCustomProfile(context: Context, base: ControllerProfileSpec): Co
             )
         }
         if (comps.isNotEmpty()) base.copy(components = comps) else base
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        android.util.Log.w("MoonlightRust", "Failed to load legacy layout ${base.id}: ${e.message}")
         base
     }
+}
+
+private fun loadActiveProfile(context: Context): ControllerProfileSpec {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val id = prefs.getString("active_profile_id", null)
+    val base = BuiltinProfiles.allPresets().find { it.id == id } ?: BuiltinProfiles.xboxStandard()
+    return loadCustomProfile(context, base)
 }
 
 private fun clearCustomProfile(context: Context, profileId: String) {
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .edit()
         .remove("layout_$profileId")
+        .remove("layout_v2_$profileId")
         .apply()
 }
-
 /**
  * In-stream overlay mounted inside `Game.java` on top of `streamView`.
  *
@@ -133,18 +136,25 @@ private fun clearCustomProfile(context: Context, profileId: String) {
 @Composable
 fun LiveStreamControllerOverlay(
     dispatcher: LiveInputDispatcher,
+    touchpadController: StreamTouchpadController? = null,
     onToggleKeyboard: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
     val context = LocalContext.current
 
     var controllerEnabled by remember { mutableStateOf(true) }
+    var cursorPaused by remember {
+        mutableStateOf(
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean("pause_touch_cursor", false)
+        )
+    }
     var menuExpanded by remember { mutableStateOf(false) }
     var showSettingsPanel by remember { mutableStateOf(false) }
     var editMode by remember { mutableStateOf(false) }
 
     var profile by remember {
-        mutableStateOf(loadCustomProfile(context, BuiltinProfiles.xboxStandard()))
+        mutableStateOf(loadActiveProfile(context))
     }
     var material by remember { mutableStateOf(ControllerMaterialPreset.FrostedGlass) }
     var opacity by remember { mutableFloatStateOf(0.78f) }
@@ -226,6 +236,8 @@ fun LiveStreamControllerOverlay(
                             }
                         }
                     },
+                    onViewportChanged = { w, h -> dispatcher.setViewport(w, h) },
+                    backgroundTouchpad = if (editMode || cursorPaused) null else touchpadController,
                     onTouchEvent = { ev ->
                         if (!editMode) {
                             dispatcher.handleTouch(profile, ev, leftHanded)
@@ -287,6 +299,19 @@ fun LiveStreamControllerOverlay(
                                 Icon(Icons.Rounded.Gamepad, contentDescription = null, modifier = Modifier.size(16.dp))
                             },
                             label = { Text(if (controllerEnabled) "ON" else "OFF") },
+                        )
+                        FilterChip(
+                            selected = !cursorPaused,
+                            onClick = {
+                                cursorPaused = !cursorPaused
+                                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                    .edit().putBoolean("pause_touch_cursor", cursorPaused).apply()
+                                menuExpanded = false
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Mouse, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text(if (cursorPaused) "Cursor ⏸" else "Cursor") },
                         )
                         FilterChip(
                             selected = false,
@@ -447,7 +472,7 @@ fun LiveStreamControllerOverlay(
                         FilterChip(selected = false, onClick = { showSettingsPanel = false }, label = { Text("Close") })
                     }
 
-                    Text("Layout Preset (Xbox / Nintendo / Custom)", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                    Text("Layout Preset (saved as default for next stream)", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -458,6 +483,8 @@ fun LiveStreamControllerOverlay(
                                 onClick = {
                                     dispatcher.releaseAll()
                                     profile = loadCustomProfile(context, preset)
+                                    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                        .edit().putString("active_profile_id", preset.id).apply()
                                     controllerEnabled = true
                                 },
                                 label = { Text(preset.name) },
@@ -517,6 +544,15 @@ fun LiveStreamControllerOverlay(
                         }
                     }
 
+                    val showDiag = remember { mutableStateOf(false) }
+                    FilterChip(selected = showDiag.value, onClick = { showDiag.value = !showDiag.value }, label = { Text("Diagnostics") })
+                    if (showDiag.value) {
+                        Text(
+                            com.limelight.platform.StreamDiagnostics.snapshotText(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textSecondary,
+                        )
+                    }
                     Text("Opacity: ${(opacity * 100).toInt()}%", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
                     Slider(value = opacity, onValueChange = { opacity = it }, valueRange = 0.2f..1.0f)
 
@@ -529,7 +565,7 @@ fun LiveStreamControllerOverlay(
                             selected = !audioOnServer,
                             onClick = {
                                 audioOnServer = false
-                                AndroidAudioRenderer.clientAudioMuted = false
+                                AudioMuteState.clientAudioMuted = false
                                 PreferenceManager.getDefaultSharedPreferences(context)
                                     .edit().putBoolean("checkbox_host_audio", false).apply()
                             },
@@ -539,11 +575,26 @@ fun LiveStreamControllerOverlay(
                             selected = audioOnServer,
                             onClick = {
                                 audioOnServer = true
-                                AndroidAudioRenderer.clientAudioMuted = true
+                                AudioMuteState.clientAudioMuted = true
                                 PreferenceManager.getDefaultSharedPreferences(context)
                                     .edit().putBoolean("checkbox_host_audio", true).apply()
                             },
                             label = { Text("Server (PC)") },
+                        )
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Pause Touch Cursor", style = MaterialTheme.typography.bodyMedium, color = palette.textPrimary, modifier = Modifier.weight(1f))
+                        Switch(
+                            checked = cursorPaused,
+                            onCheckedChange = { paused ->
+                                cursorPaused = paused
+                                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                    .edit().putBoolean("pause_touch_cursor", paused).apply()
+                            },
                         )
                     }
 

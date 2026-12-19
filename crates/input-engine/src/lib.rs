@@ -9,8 +9,13 @@
 
 pub mod bindings;
 pub mod engine;
+pub mod physical_gamepad;
 
 pub use bindings::{
     BindingAction, CombinationBinding, DirectionalBinding, InputBinding, TouchBehavior,
 };
 pub use engine::{DispatchEvent, GamepadState, InputEngine, InputSourceId};
+pub use physical_gamepad::{
+    android_keycode_to_gamepad_button, apply_android_gamepad_key, normalize_stick,
+    normalize_trigger,
+};

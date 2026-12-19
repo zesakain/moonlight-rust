@@ -30,6 +30,7 @@ object RustBridge {
     external fun nativePointerMove(handle: Long, pointerId: Int, x: Float, y: Float, refW: Short, refH: Short): String
     external fun nativePointerUp(handle: Long, pointerId: Int, x: Float, y: Float, refW: Short, refH: Short): String
     external fun nativeReleaseAll(handle: Long, refW: Short, refH: Short): String
+    external fun nativeSetViewport(handle: Long, width: Float, height: Float)
 
     external fun nativePresetProfileJson(presetId: String): String
     external fun nativeCreateEditor(profileJson: String): Long
@@ -41,6 +42,69 @@ object RustBridge {
     external fun nativeSendWol(mac: String, broadcastIp: String): Int
     external fun nativeParseAppListXml(xml: String): String
     external fun nativeFetchServerInfoHttp(host: String, port: Int): String
+    external fun nativeDiscoverMdnsHosts(timeoutMs: Int): String
+    external fun nativeProbeHost(address: String, timeoutMs: Int): String
+    external fun nativeGeneratePairPin(): String
+    external fun nativeLoadHostsJson(storePath: String): String
+    external fun nativeUpsertHostFromProbe(storePath: String, probeJson: String): Int
+    external fun nativeRemoveHost(storePath: String, uuid: String): Int
+    external fun nativeTestHostConnectivity(host: String, httpPort: Int, httpsPort: Int): String
+    external fun nativeRtspHandshake(host: String, rtspPort: Int): String
+    external fun nativeEncodeMultiControllerPacket(
+        controllerNumber: Short,
+        activeGamepadMask: Short,
+        buttonFlags: Int,
+        leftTrigger: Byte,
+        rightTrigger: Byte,
+        leftStickX: Short,
+        leftStickY: Short,
+        rightStickX: Short,
+        rightStickY: Short,
+    ): ByteArray
+    external fun nativeInitIdentity(identityDir: String): String
+    external fun nativePairHostMtls(
+        identityDir: String,
+        host: String,
+        httpPort: Int,
+        httpsPort: Int,
+        pin: String,
+    ): String
+    external fun nativeFetchAppListMtls(identityDir: String, host: String, httpsPort: Int): String
+    external fun nativeLaunchAppMtls(
+        identityDir: String,
+        host: String,
+        httpsPort: Int,
+        appId: Int,
+        width: Int,
+        height: Int,
+        fps: Int,
+        riKeyHex: String,
+        riKeyId: Int,
+        localAudio: Int,
+        resume: Int,
+    ): String
+    external fun nativeCancelAppMtls(identityDir: String, host: String, httpsPort: Int): Int
+    external fun nativeUnpairHostMtls(identityDir: String, host: String, httpPort: Int): Int
+
+    // Genuine Controller-Only Mode (ChaCha20-Poly1305 encrypted UDP, zero video/audio)
+    external fun nativeControllerOnlyConnect(host: String, port: Int, secret: String): Long
+    external fun nativeControllerOnlyDisconnect(handle: Long)
+    external fun nativeControllerOnlyHeartbeat(handle: Long): Int
+    external fun nativeControllerOnlyReleaseAll(handle: Long): Int
+    external fun nativeControllerOnlySendKey(handle: Long, vk: Int, down: Boolean, modifiers: Int): Int
+    external fun nativeControllerOnlySendMouseMove(handle: Long, dx: Short, dy: Short): Int
+    external fun nativeControllerOnlySendMouseButton(handle: Long, button: Byte, down: Boolean): Int
+    external fun nativeControllerOnlySendScroll(handle: Long, dx: Short, dy: Short): Int
+    external fun nativeControllerOnlySendGamepad(
+        handle: Long,
+        buttons: Int,
+        leftTrigger: Byte,
+        rightTrigger: Byte,
+        leftStickX: Short,
+        leftStickY: Short,
+        rightStickX: Short,
+        rightStickY: Short,
+    ): Int
 
     fun parseDispatchPackets(json: String): List<DispatchPacket> {
         if (json.isBlank() || json == "[]") return emptyList()

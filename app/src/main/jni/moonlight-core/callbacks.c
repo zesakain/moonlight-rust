@@ -254,8 +254,14 @@ void BridgeArCleanup() {
     (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeArCleanupMethod);
 }
 
+extern volatile long long gDiagAudioDecoded;
+extern volatile long long gDiagAudioDecodeFailures;
+extern volatile long long gDiagAudioPcmCallbacks;
+extern volatile long long gDiagAudioLastFrameBytes;
+
 void BridgeArDecodeAndPlaySample(char* sampleData, int sampleLength) {
     JNIEnv* env = GetThreadEnv();
+    __atomic_store_n(&gDiagAudioLastFrameBytes, (long long)sampleLength, __ATOMIC_RELAXED);
 
     jshort* decodedData = (*env)->GetPrimitiveArrayCritical(env, DecodedAudioBuffer, NULL);
 
@@ -266,16 +272,19 @@ void BridgeArDecodeAndPlaySample(char* sampleData, int sampleLength) {
                                             OpusConfig.samplesPerFrame,
                                             0);
     if (decodeLen > 0) {
+        __atomic_fetch_add(&gDiagAudioDecoded, 1, __ATOMIC_RELAXED);
         // We must release the array elements before making further JNI calls
         (*env)->ReleasePrimitiveArrayCritical(env, DecodedAudioBuffer, decodedData, 0);
 
         (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeArPlaySampleMethod, DecodedAudioBuffer);
+        __atomic_fetch_add(&gDiagAudioPcmCallbacks, 1, __ATOMIC_RELAXED);
         if ((*env)->ExceptionCheck(env)) {
             // We will crash here
             (*JVM)->DetachCurrentThread(JVM);
         }
     }
     else {
+        __atomic_fetch_add(&gDiagAudioDecodeFailures, 1, __ATOMIC_RELAXED);
         // We can abort here to avoid the copy back since no data was modified
         (*env)->ReleasePrimitiveArrayCritical(env, DecodedAudioBuffer, decodedData, JNI_ABORT);
     }
@@ -299,13 +308,17 @@ void BridgeClStageFailed(int stage, int errorCode) {
     (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeClStageFailedMethod, stage, errorCode);
 }
 
+extern volatile int gDiagConnectionActive;
+
 void BridgeClConnectionStarted(void) {
+    __atomic_store_n(&gDiagConnectionActive, 1, __ATOMIC_RELEASE);
     JNIEnv* env = GetThreadEnv();
 
     (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeClConnectionStartedMethod);
 }
 
 void BridgeClConnectionTerminated(int errorCode) {
+    __atomic_store_n(&gDiagConnectionActive, 0, __ATOMIC_RELEASE);
     JNIEnv* env = GetThreadEnv();
 
     (*env)->CallStaticVoidMethod(env, GlobalBridgeClass, BridgeClConnectionTerminatedMethod, errorCode);

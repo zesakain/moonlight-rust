@@ -1,18 +1,18 @@
 package com.limelight.ui.controller
 
 import android.util.Log
-import com.limelight.nvstream.NvConnection
-import com.limelight.nvstream.input.ControllerPacket
-import com.limelight.nvstream.input.KeyboardPacket
-import com.limelight.nvstream.input.MouseButtonPacket
+import com.limelight.platform.InputProtocolConstants
+import com.limelight.platform.StreamDiagnostics
+import com.limelight.platform.StreamDiagnostics.Counter
+import com.limelight.platform.StreamInputSink
+import com.limelight.rust.ComponentBinding
 import com.limelight.rust.ComponentKind
-import com.limelight.rust.ComponentShape
+import com.limelight.rust.ControllerProfileJson
 import com.limelight.rust.ControllerProfileSpec
 import com.limelight.rust.DispatchPacket
+import com.limelight.rust.KeyCatalog
 import com.limelight.rust.RustBridge
 import com.limelight.rust.VirtualComponentSpec
-import org.json.JSONArray
-import org.json.JSONObject
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -20,14 +20,21 @@ import kotlin.math.roundToInt
  * Live input dispatcher backed by the native Rust `moonlight-input-engine` &
  * `moonlight-virtual-controller` crates via [RustBridge] JNI (`libmoonlight_android_bridge.so`).
  *
- * Falls back to the Kotlin dispatcher only if the native library is unavailable for the host ABI.
+ * Falls back to a binding-driven Kotlin dispatcher only if the native library is unavailable for
+ * the host ABI. The fallback is counted ([Counter.RUST_ENGINE_FALLBACKS]) and logged, never silent.
+ *
+ * Packets produced while the input sink is unavailable are counted as drops
+ * ([Counter.SINK_UNAVAILABLE_DROPS]) and logged (rate-limited) instead of vanishing.
  */
 class LiveInputDispatcher(
-    private val connProvider: () -> NvConnection?,
+    private val connProvider: () -> StreamInputSink?,
     private val onInvokeKeyboard: () -> Unit,
 ) {
     private var rustHandle: Long = 0L
     private var rustProfileKey: String? = null
+    private var viewportW = 1920f
+    private var viewportH = 1080f
+    private var fallbackLogged = false
 
     val isUsingRustEngine: Boolean
         get() = RustBridge.isNativeLoaded && rustHandle != 0L
@@ -46,28 +53,48 @@ class LiveInputDispatcher(
     private var rightStickX: Short = 0
     private var rightStickY: Short = 0
 
+    /** Tells the Rust engine the real canvas size in pixels (stick radius, touchpad scale). */
+    fun setViewport(widthPx: Float, heightPx: Float) {
+        if (widthPx < 1f || heightPx < 1f) return
+        if (widthPx == viewportW && heightPx == viewportH) return
+        viewportW = widthPx
+        viewportH = heightPx
+        if (rustHandle != 0L) RustBridge.nativeSetViewport(rustHandle, widthPx, heightPx)
+    }
+
     private fun ensureRustHandle(profile: ControllerProfileSpec, leftHanded: Boolean): Long {
-        if (!RustBridge.isNativeLoaded) return 0L
+        if (!RustBridge.isNativeLoaded) {
+            noteFallback("libmoonlight_android_bridge.so not loaded for this ABI")
+            return 0L
+        }
         val key = "${profile.id}:${profile.components.hashCode()}:$leftHanded"
         if (rustHandle != 0L && rustProfileKey == key) {
             return rustHandle
         }
         if (rustHandle != 0L) {
-            val cleanupJson = RustBridge.nativeReleaseAll(rustHandle, 1920, 1080)
-            dispatchPackets(RustBridge.parseDispatchPackets(cleanupJson))
+            // Never leave a key/button held when the profile changes.
+            dispatchPackets(RustBridge.parseDispatchPackets(RustBridge.nativeReleaseAll(rustHandle, 1920, 1080)))
             RustBridge.nativeDestroyController(rustHandle)
             rustHandle = 0L
         }
-        val json = serializeProfileForRust(profile, leftHanded)
-        val handle = RustBridge.nativeCreateController(json, 1920f, 1080f)
+        val json = ControllerProfileJson.toRustJson(profile, leftHanded)
+        val handle = RustBridge.nativeCreateController(json, viewportW, viewportH)
         if (handle != 0L) {
             rustHandle = handle
             rustProfileKey = key
-            Log.i("MoonlightRust", "RustEngine ACTIVE via JNI (profile=${profile.id}, components=${profile.components.size})")
+            Log.i(TAG, "RustEngine ACTIVE via JNI (profile=${profile.id}, components=${profile.components.size}, viewport=${viewportW}x$viewportH)")
         } else {
-            Log.w("MoonlightRust", "RustEngine failed to parse profile ${profile.id}; using fallback")
+            noteFallback("Rust rejected profile '${profile.id}' (invalid JSON/binding)")
         }
         return rustHandle
+    }
+
+    private fun noteFallback(reason: String) {
+        StreamDiagnostics.inc(Counter.RUST_ENGINE_FALLBACKS)
+        if (!fallbackLogged) {
+            fallbackLogged = true
+            Log.e(TAG, "Input falling back to Kotlin dispatcher: $reason")
+        }
     }
 
     fun handleTouch(
@@ -75,6 +102,7 @@ class LiveInputDispatcher(
         event: ControllerTouchEvent,
         leftHanded: Boolean = false,
     ) {
+        StreamDiagnostics.inc(Counter.TOUCH_EVENTS)
         val handle = ensureRustHandle(profile, leftHanded)
         if (handle != 0L) {
             val json = when (event) {
@@ -85,12 +113,14 @@ class LiveInputDispatcher(
                 is ControllerTouchEvent.Up ->
                     RustBridge.nativePointerUp(handle, event.pointerId, event.normX, event.normY, 1920, 1080)
             }
-            dispatchPackets(RustBridge.parseDispatchPackets(json))
+            val packets = RustBridge.parseDispatchPackets(json)
+            StreamDiagnostics.inc(Counter.INPUT_EVENTS_GENERATED)
+            dispatchPackets(packets)
             return
         }
 
-        // Kotlin fallback if native .so not loaded
         val comp = profile.components.find { it.id == event.componentId } ?: return
+        StreamDiagnostics.inc(Counter.INPUT_EVENTS_GENERATED)
         when (event) {
             is ControllerTouchEvent.Down -> onDownFallback(comp, event.normX, event.normY, leftHanded)
             is ControllerTouchEvent.Move -> onMoveFallback(comp, event.normX, event.normY, event.deltaX, event.deltaY, leftHanded)
@@ -120,7 +150,22 @@ class LiveInputDispatcher(
     }
 
     private fun dispatchPackets(packets: List<DispatchPacket>) {
+        if (packets.isEmpty()) return
+        StreamDiagnostics.inc(Counter.RUST_PACKETS, packets.size.toLong())
         val conn = connProvider()
+        if (conn == null) {
+            // Surface (never hide) lost input: the engine believes these were delivered.
+            val dropped = packets.count { it !is DispatchPacket.InvokeSoftwareKeyboard && it !is DispatchPacket.LayerSwitch }
+            if (dropped > 0) {
+                StreamDiagnostics.inc(Counter.SINK_UNAVAILABLE_DROPS, dropped.toLong())
+                StreamDiagnostics.warnRateLimited(
+                    "sink_null",
+                    "Input DROPPED: sink unavailable (state=${StreamDiagnostics.sessionState}), $dropped packet(s)",
+                )
+            }
+        } else {
+            StreamDiagnostics.inc(Counter.SINK_AVAILABLE)
+        }
         for (pkt in packets) {
             when (pkt) {
                 is DispatchPacket.Keyboard ->
@@ -130,7 +175,7 @@ class LiveInputDispatcher(
                 is DispatchPacket.MousePosition ->
                     conn?.sendMousePosition(pkt.x, pkt.y, pkt.refWidth, pkt.refHeight)
                 is DispatchPacket.MouseButton -> {
-                    if (pkt.action == MouseButtonPacket.PRESS_EVENT) {
+                    if (pkt.action == InputProtocolConstants.MOUSE_PRESS) {
                         conn?.sendMouseButtonDown(pkt.button)
                     } else {
                         conn?.sendMouseButtonUp(pkt.button)
@@ -153,225 +198,131 @@ class LiveInputDispatcher(
                         pkt.rightStickY,
                     )
                 is DispatchPacket.InvokeSoftwareKeyboard -> onInvokeKeyboard()
-                is DispatchPacket.LayerSwitch -> {}
+                is DispatchPacket.LayerSwitch ->
+                    Log.i(TAG, "layer switch -> ${pkt.targetLayer} (engine-side; no host packet)")
             }
         }
     }
 
-    private fun serializeProfileForRust(profile: ControllerProfileSpec, leftHanded: Boolean): String {
-        val compsArr = JSONArray()
-        for (c in profile.components) {
-            val cx = if (leftHanded) 1f - c.x else c.x
-            compsArr.put(
-                JSONObject().apply {
-                    put("id", c.id)
-                    put("type", rustComponentType(c.kind))
-                    put("x", cx.toDouble())
-                    put("y", c.y.toDouble())
-                    put("width", c.width.coerceIn(0.02f, 0.99f).toDouble())
-                    put("height", c.height.coerceIn(0.02f, 0.99f).toDouble())
-                    put("shape", rustShape(c.shape))
-                    put("label", c.label)
-                    put("binding", rustBindingJson(c))
-                    put("touch_behavior", if (c.isToggle) "toggle" else "momentary")
-                    put("visible", true)
-                    put("layer", c.layer)
-                }
-            )
-        }
-        return JSONObject().apply {
-            put("schema_version", 1)
-            put("id", profile.id)
-            put("name", profile.name)
-            put("orientation", "landscape")
-            put("layers", JSONArray(profile.layers))
-            put("components", compsArr)
-        }.toString()
-    }
+    // --- Kotlin fallback implementation (for ABIs without libmoonlight_android_bridge.so) ---
+    // Driven by the same explicit ComponentBinding the Rust engine receives.
 
-    private fun rustComponentType(kind: ComponentKind): String = when (kind) {
-        ComponentKind.MomentaryButton -> "momentary_button"
-        ComponentKind.ToggleButton -> "toggle_button"
-        ComponentKind.HoldButton -> "hold_button"
-        ComponentKind.AnalogJoystick -> "analog_joystick"
-        ComponentKind.KeyboardJoystick -> "keyboard_joystick"
-        ComponentKind.DirectionalPad -> "directional_pad"
-        ComponentKind.Touchpad -> "touchpad"
-        ComponentKind.MouseButton -> "mouse_button"
-        ComponentKind.ScrollButton -> "scroll_button"
-        ComponentKind.KeyboardLauncher -> "keyboard_launcher"
-        ComponentKind.ModifierKey -> "modifier_key"
-        ComponentKind.CombinationButton -> "combination_button"
-        ComponentKind.AnalogSlider -> "momentary_button"
-        ComponentKind.LayerSwitchButton -> "layer_switch_button"
-        ComponentKind.RadialMenu -> "radial_menu"
-    }
-
-    private fun rustShape(shape: ComponentShape): String = when (shape) {
-        ComponentShape.Circle -> "circle"
-        ComponentShape.RoundedRect -> "rounded_rect"
-        ComponentShape.Capsule -> "capsule"
-        ComponentShape.Diamond -> "diamond"
-    }
-
-    private fun rustBindingJson(c: VirtualComponentSpec): JSONObject {
-        when (c.kind) {
-            ComponentKind.KeyboardLauncher -> return JSONObject().put("type", "invoke_software_keyboard")
-            ComponentKind.Touchpad -> return JSONObject().put("type", "mouse_move").put("mode", "relative").put("sensitivity", 1.2)
-            ComponentKind.KeyboardJoystick -> return JSONObject()
-                .put("type", "keyboard_directional")
-                .put("up", "W").put("down", "S").put("left", "A").put("right", "D")
-                .put("threshold", 0.25)
-            ComponentKind.AnalogJoystick -> return JSONObject()
-                .put("type", "gamepad_stick")
-                .put("stick", if (c.id == "left_stick") "left" else "right")
-                .put("dead_zone", 0.12)
-                .put("sensitivity", 1.0)
-            ComponentKind.ScrollButton -> return JSONObject()
-                .put("type", "scroll")
-                .put("axis", "vertical")
-                .put("delta", if (c.id.contains("up")) 120 else -120)
-            else -> {}
-        }
-
-        if (c.id == "lt") return JSONObject().put("type", "gamepad_trigger").put("trigger", "left")
-        if (c.id == "rt") return JSONObject().put("type", "gamepad_trigger").put("trigger", "right")
-
-        val gpBtn = when (c.id) {
-            "btn_a" -> "a"
-            "btn_b" -> "b"
-            "btn_x" -> "x"
-            "btn_y" -> "y"
-            "lb" -> "left_bumper"
-            "rb" -> "right_bumper"
-            "view" -> "back"
-            "menu" -> "start"
-            "dpad_up" -> "dpad_up"
-            "dpad_down" -> "dpad_down"
-            "dpad_left" -> "dpad_left"
-            "dpad_right" -> "dpad_right"
-            "ls_click" -> "left_stick_click"
-            "rs_click" -> "right_stick_click"
-            else -> null
-        }
-        if (gpBtn != null) {
-            return JSONObject().put("type", "gamepad_button").put("button", gpBtn)
-        }
-
-        val mouseBtn = when {
-            c.id == "lmb" || c.label.equals("LMB", ignoreCase = true) -> "left"
-            c.id == "rmb" || c.id == "cam_hold" || c.label.equals("RMB", ignoreCase = true) -> "right"
-            c.id == "mmb" || c.label.equals("MMB", ignoreCase = true) -> "middle"
-            else -> null
-        }
-        if (mouseBtn != null) {
-            return JSONObject().put("type", "mouse_button").put("button", mouseBtn)
-        }
-
-        if (c.id == "combo_ctrl1") {
-            return JSONObject().put("type", "combination").put("keys", JSONArray(listOf("LEFT_CTRL", "KEY1")))
-        }
-
-        val keyName = when (c.id) {
-            "sprint" -> "LEFT_SHIFT"
-            "attack" -> "F"
-            "skill_1" -> "KEY1"
-            "inventory" -> "I"
-            "map" -> "M"
-            else -> when (c.label.uppercase()) {
-                "SPACE" -> "SPACE"
-                "ESC" -> "ESCAPE"
-                "TAB" -> "TAB"
-                "SHIFT" -> "LEFT_SHIFT"
-                "CTRL" -> "LEFT_CTRL"
-                "ENTER" -> "ENTER"
-                else -> {
-                    val ch = c.label.uppercase().singleOrNull()
-                    when {
-                        ch != null && ch in 'A'..'Z' -> ch.toString()
-                        ch != null && ch in '0'..'9' -> "KEY$ch"
-                        else -> null
-                    }
-                }
-            }
-        }
-        return if (keyName != null) {
-            JSONObject().put("type", "keyboard").put("key", keyName)
-        } else {
-            JSONObject().put("type", "none")
-        }
-    }
-
-    // --- Kotlin fallback implementation (for non-arm64 emulators without .so) ---
+    private fun bindingOf(comp: VirtualComponentSpec): ComponentBinding = ControllerProfileJson.effectiveBinding(comp)
 
     private fun onDownFallback(comp: VirtualComponentSpec, normX: Float, normY: Float, leftHanded: Boolean) {
-        if (comp.kind == ComponentKind.KeyboardLauncher) {
-            onInvokeKeyboard()
-            return
-        }
-        if (comp.kind == ComponentKind.AnalogJoystick) {
-            val (nx, ny) = stickAxes(comp, normX, normY, leftHanded)
-            updateStick(comp.id, nx, ny)
-            return
-        }
-        if (comp.kind == ComponentKind.KeyboardJoystick) {
-            val (nx, ny) = stickAxes(comp, normX, normY, leftHanded)
-            updateWasd(comp.id, nx, ny)
-            return
-        }
-        if (comp.kind == ComponentKind.Touchpad) return
-        if (comp.isToggle) {
-            if (comp.id in toggledSources) {
-                toggledSources.remove(comp.id)
-                releaseDigitalFallback(comp)
-            } else {
-                toggledSources.add(comp.id)
-                pressDigitalFallback(comp)
+        when (val b = bindingOf(comp)) {
+            is ComponentBinding.SoftKeyboard -> onInvokeKeyboard()
+            is ComponentBinding.PadStick -> {
+                val (nx, ny) = stickAxes(comp, normX, normY, leftHanded)
+                updateStick(b.stick == "left", nx, ny)
             }
-        } else {
-            pressDigitalFallback(comp)
+            is ComponentBinding.Directional -> {
+                val (nx, ny) = stickAxes(comp, normX, normY, leftHanded)
+                updateDirectional(comp.id, b, nx, ny)
+            }
+            is ComponentBinding.MouseMove, is ComponentBinding.None -> {}
+            else -> {
+                if (comp.isToggle || comp.kind == ComponentKind.ToggleButton) {
+                    if (comp.id in toggledSources) {
+                        toggledSources.remove(comp.id)
+                        releaseDigitalFallback(comp, b)
+                    } else {
+                        toggledSources.add(comp.id)
+                        pressDigitalFallback(comp, b)
+                    }
+                } else {
+                    pressDigitalFallback(comp, b)
+                }
+            }
         }
     }
 
     private fun onMoveFallback(comp: VirtualComponentSpec, normX: Float, normY: Float, dx: Float, dy: Float, leftHanded: Boolean) {
-        when (comp.kind) {
-            ComponentKind.AnalogJoystick -> {
+        when (val b = bindingOf(comp)) {
+            is ComponentBinding.PadStick -> {
                 val (nx, ny) = stickAxes(comp, normX, normY, leftHanded)
-                updateStick(comp.id, nx, ny)
+                updateStick(b.stick == "left", nx, ny)
             }
-            ComponentKind.KeyboardJoystick -> {
+            is ComponentBinding.Directional -> {
                 val (nx, ny) = stickAxes(comp, normX, normY, leftHanded)
-                updateWasd(comp.id, nx, ny)
+                updateDirectional(comp.id, b, nx, ny)
             }
-            ComponentKind.Touchpad -> {
-                connProvider()?.sendMouseMove((dx * 1.2f).roundToInt().toShort(), (dy * 1.2f).roundToInt().toShort())
+            is ComponentBinding.MouseMove -> {
+                val sx = (dx * b.sensitivity).roundToInt()
+                val sy = (dy * b.sensitivity).roundToInt()
+                if (sx != 0 || sy != 0) {
+                    connProvider()?.sendMouseMove(sx.coerceIn(-32768, 32767).toShort(), sy.coerceIn(-32768, 32767).toShort())
+                }
             }
             else -> {}
         }
     }
 
     private fun onUpFallback(comp: VirtualComponentSpec) {
-        when (comp.kind) {
-            ComponentKind.AnalogJoystick -> updateStick(comp.id, 0f, 0f)
-            ComponentKind.KeyboardJoystick -> syncSourceKeys(comp.id, emptySet())
-            else -> if (!comp.isToggle) releaseDigitalFallback(comp)
+        when (val b = bindingOf(comp)) {
+            is ComponentBinding.PadStick -> updateStick(b.stick == "left", 0f, 0f)
+            is ComponentBinding.Directional -> syncSourceKeys(comp.id, emptySet())
+            is ComponentBinding.MouseMove, is ComponentBinding.SoftKeyboard, is ComponentBinding.None -> {}
+            else -> if (!(comp.isToggle || comp.kind == ComponentKind.ToggleButton)) releaseDigitalFallback(comp, b)
         }
     }
 
-    private fun pressDigitalFallback(comp: VirtualComponentSpec) {
-        if (comp.id == "lt") { leftTrigger = 0xFF.toByte(); sendGamepad(); return }
-        if (comp.id == "rt") { rightTrigger = 0xFF.toByte(); sendGamepad(); return }
-        gamepadFlagFor(comp.id)?.let { flag -> buttonFlags = buttonFlags or flag; sendGamepad(); return }
-        mouseButtonFor(comp)?.let { btn -> acquireMouse(comp.id, btn); return }
-        for (vk in keyboardVksFor(comp)) acquireKey(comp.id, vk)
+    private fun gamepadFlag(name: String): Int = when (name) {
+        "a" -> InputProtocolConstants.A_FLAG
+        "b" -> InputProtocolConstants.B_FLAG
+        "x" -> InputProtocolConstants.X_FLAG
+        "y" -> InputProtocolConstants.Y_FLAG
+        "left_bumper" -> InputProtocolConstants.LB_FLAG
+        "right_bumper" -> InputProtocolConstants.RB_FLAG
+        "back" -> InputProtocolConstants.BACK_FLAG
+        "start" -> InputProtocolConstants.PLAY_FLAG
+        "dpad_up" -> InputProtocolConstants.UP_FLAG
+        "dpad_down" -> InputProtocolConstants.DOWN_FLAG
+        "dpad_left" -> InputProtocolConstants.LEFT_FLAG
+        "dpad_right" -> InputProtocolConstants.RIGHT_FLAG
+        "left_stick_click" -> InputProtocolConstants.LS_CLK_FLAG
+        "right_stick_click" -> InputProtocolConstants.RS_CLK_FLAG
+        "special" -> InputProtocolConstants.SPECIAL_BUTTON_FLAG
+        else -> 0
     }
 
-    private fun releaseDigitalFallback(comp: VirtualComponentSpec) {
-        if (comp.id == "lt") { leftTrigger = 0; sendGamepad(); return }
-        if (comp.id == "rt") { rightTrigger = 0; sendGamepad(); return }
-        gamepadFlagFor(comp.id)?.let { flag -> buttonFlags = buttonFlags and flag.inv(); sendGamepad(); return }
-        mouseButtonFor(comp)?.let { btn -> releaseMouse(comp.id, btn); return }
-        syncSourceKeys(comp.id, emptySet())
+    private fun mouseId(name: String): Byte = when (name) {
+        "left" -> InputProtocolConstants.MOUSE_LEFT
+        "middle" -> InputProtocolConstants.MOUSE_MIDDLE
+        "right" -> InputProtocolConstants.MOUSE_RIGHT
+        "x1" -> 0x04
+        else -> 0x05
+    }
+
+    private fun pressDigitalFallback(comp: VirtualComponentSpec, b: ComponentBinding) {
+        when (b) {
+            is ComponentBinding.PadTrigger -> {
+                if (b.trigger == "left") leftTrigger = 0xFF.toByte() else rightTrigger = 0xFF.toByte()
+                sendGamepad()
+            }
+            is ComponentBinding.PadButton -> { buttonFlags = buttonFlags or gamepadFlag(b.button); sendGamepad() }
+            is ComponentBinding.Mouse -> acquireMouse(comp.id, mouseId(b.button))
+            is ComponentBinding.Key -> KeyCatalog.vk(b.key)?.let { acquireKey(comp.id, it) }
+            is ComponentBinding.Combo -> b.keys.forEach { k -> KeyCatalog.vk(k)?.let { acquireKey(comp.id, it) } }
+            is ComponentBinding.Scroll -> {
+                val amt = b.delta.coerceIn(-32768, 32767).toShort()
+                if (b.axis == "horizontal") connProvider()?.sendMouseHighResHScroll(amt) else connProvider()?.sendMouseHighResScroll(amt)
+            }
+            else -> {}
+        }
+    }
+
+    private fun releaseDigitalFallback(comp: VirtualComponentSpec, b: ComponentBinding) {
+        when (b) {
+            is ComponentBinding.PadTrigger -> {
+                if (b.trigger == "left") leftTrigger = 0 else rightTrigger = 0
+                sendGamepad()
+            }
+            is ComponentBinding.PadButton -> { buttonFlags = buttonFlags and gamepadFlag(b.button).inv(); sendGamepad() }
+            is ComponentBinding.Mouse -> releaseMouse(comp.id, mouseId(b.button))
+            is ComponentBinding.Key, is ComponentBinding.Combo -> syncSourceKeys(comp.id, emptySet())
+            else -> {}
+        }
     }
 
     private fun releaseAllFallback() {
@@ -379,7 +330,7 @@ class LiveInputDispatcher(
         val allKeys = keyRefCounts.keys.toList()
         keyRefCounts.clear()
         heldKeysBySource.clear()
-        for (vk in allKeys) conn?.sendKeyboardInput((0x8000 or vk).toShort(), KeyboardPacket.KEY_UP, 0, 0)
+        for (vk in allKeys) conn?.sendKeyboardInput((0x8000 or vk).toShort(), InputProtocolConstants.KEY_UP, 0, 0)
         val allMouse = mouseRefCounts.keys.toList()
         mouseRefCounts.clear()
         heldMouseBySource.clear()
@@ -390,24 +341,26 @@ class LiveInputDispatcher(
         sendGamepad()
     }
 
-    private fun updateStick(id: String, nx: Float, ny: Float) {
+    private fun updateStick(left: Boolean, nx: Float, ny: Float) {
         val sx = (nx.coerceIn(-1f, 1f) * 32767f).roundToInt().toShort()
         val sy = ((-ny).coerceIn(-1f, 1f) * 32767f).roundToInt().toShort()
-        if (id == "left_stick") { leftStickX = sx; leftStickY = sy } else { rightStickX = sx; rightStickY = sy }
+        if (left) { leftStickX = sx; leftStickY = sy } else { rightStickX = sx; rightStickY = sy }
         sendGamepad()
     }
 
-    private fun updateWasd(sourceId: String, nx: Float, ny: Float) {
+    private fun updateDirectional(sourceId: String, b: ComponentBinding.Directional, nx: Float, ny: Float) {
         val desired = mutableSetOf<Int>()
-        if (ny < -0.28f) desired.add(0x57)
-        if (ny > 0.28f) desired.add(0x53)
-        if (nx < -0.28f) desired.add(0x41)
-        if (nx > 0.28f) desired.add(0x44)
+        val t = b.threshold
+        if (ny < -t) KeyCatalog.vk(b.up)?.let(desired::add)
+        if (ny > t) KeyCatalog.vk(b.down)?.let(desired::add)
+        if (nx < -t) KeyCatalog.vk(b.left)?.let(desired::add)
+        if (nx > t) KeyCatalog.vk(b.right)?.let(desired::add)
         syncSourceKeys(sourceId, desired)
     }
 
     private fun sendGamepad() {
         connProvider()?.sendControllerInput(0.toShort(), 1.toShort(), buttonFlags, leftTrigger, rightTrigger, leftStickX, leftStickY, rightStickX, rightStickY)
+            ?: StreamDiagnostics.inc(Counter.SINK_UNAVAILABLE_DROPS)
     }
 
     private fun acquireKey(sourceId: String, vk: Int) {
@@ -415,7 +368,7 @@ class LiveInputDispatcher(
         if (set.add(vk)) {
             val c = (keyRefCounts[vk] ?: 0) + 1
             keyRefCounts[vk] = c
-            if (c == 1) connProvider()?.sendKeyboardInput((0x8000 or vk).toShort(), KeyboardPacket.KEY_DOWN, 0, 0)
+            if (c == 1) connProvider()?.sendKeyboardInput((0x8000 or vk).toShort(), InputProtocolConstants.KEY_DOWN, 0, 0)
         }
     }
 
@@ -423,7 +376,7 @@ class LiveInputDispatcher(
         val next = ((keyRefCounts[vk] ?: return) - 1).coerceAtLeast(0)
         if (next == 0) {
             keyRefCounts.remove(vk)
-            connProvider()?.sendKeyboardInput((0x8000 or vk).toShort(), KeyboardPacket.KEY_UP, 0, 0)
+            connProvider()?.sendKeyboardInput((0x8000 or vk).toShort(), InputProtocolConstants.KEY_UP, 0, 0)
         } else keyRefCounts[vk] = next
     }
 
@@ -450,45 +403,18 @@ class LiveInputDispatcher(
         }
     }
 
+    /** Pixel-space circular deflection, identical to Rust `compute_stick_axes`. */
     private fun stickAxes(comp: VirtualComponentSpec, normX: Float, normY: Float, leftHanded: Boolean): Pair<Float, Float> {
         val cx = if (leftHanded) 1f - comp.x else comp.x
-        var dx = (normX - cx) / (comp.width * 0.5f).coerceAtLeast(0.01f)
-        var dy = (normY - comp.y) / (comp.height * 0.5f).coerceAtLeast(0.01f)
+        val radius = (minOf(comp.width * viewportW, comp.height * viewportH) * 0.5f).coerceAtLeast(1f)
+        var dx = (normX - cx) * viewportW / radius
+        var dy = (normY - comp.y) * viewportH / radius
         val mag = hypot(dx, dy)
         if (mag > 1f) { dx /= mag; dy /= mag }
-        return if (mag < 0.10f) 0f to 0f else dx to dy
+        return dx to dy
     }
 
-    private fun gamepadFlagFor(id: String): Int? = when (id) {
-        "btn_a" -> ControllerPacket.A_FLAG
-        "btn_b" -> ControllerPacket.B_FLAG
-        "btn_x" -> ControllerPacket.X_FLAG
-        "btn_y" -> ControllerPacket.Y_FLAG
-        "lb" -> ControllerPacket.LB_FLAG
-        "rb" -> ControllerPacket.RB_FLAG
-        "view" -> ControllerPacket.BACK_FLAG
-        "menu" -> ControllerPacket.PLAY_FLAG
-        "dpad_up" -> ControllerPacket.UP_FLAG
-        "dpad_down" -> ControllerPacket.DOWN_FLAG
-        "dpad_left" -> ControllerPacket.LEFT_FLAG
-        "dpad_right" -> ControllerPacket.RIGHT_FLAG
-        else -> null
-    }
-
-    private fun mouseButtonFor(comp: VirtualComponentSpec): Byte? = when {
-        comp.id == "lmb" || comp.label.equals("LMB", ignoreCase = true) -> MouseButtonPacket.BUTTON_LEFT
-        comp.id == "rmb" || comp.id == "cam_hold" || comp.label.equals("RMB", ignoreCase = true) -> MouseButtonPacket.BUTTON_RIGHT
-        comp.id == "mmb" || comp.label.equals("MMB", ignoreCase = true) -> MouseButtonPacket.BUTTON_MIDDLE
-        else -> null
-    }
-
-    private fun keyboardVksFor(comp: VirtualComponentSpec): List<Int> = when (comp.id) {
-        "sprint" -> listOf(0xA0)
-        "attack" -> listOf(0x46)
-        "skill_1" -> listOf(0x31)
-        "combo_ctrl1" -> listOf(0xA2, 0x31)
-        "inventory" -> listOf(0x49)
-        "map" -> listOf(0x4D)
-        else -> emptyList()
+    private companion object {
+        const val TAG = "MoonlightRust"
     }
 }

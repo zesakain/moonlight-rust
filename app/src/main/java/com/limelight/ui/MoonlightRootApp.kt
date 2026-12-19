@@ -52,10 +52,20 @@ fun MoonlightRootApp(
         onLandscapeModeChanged(landscape)
     }
 
+    val ctx = androidx.compose.ui.platform.LocalContext.current
     var appearance by remember { mutableStateOf(LunarAppearance.Dark) }
     var accessibility by remember { mutableStateOf(LunarAccessibilityConfig()) }
     var selectedMode by remember { mutableStateOf(OperatingMode.GameStreaming) }
-    var activeProfile by remember { mutableStateOf(BuiltinProfiles.xboxStandard()) }
+    var activeProfile by remember {
+        val prefs = ctx.getSharedPreferences("moonlight_rust_controller_layouts", android.content.Context.MODE_PRIVATE)
+        val savedId = prefs.getString("active_profile_id", null)
+        val base = BuiltinProfiles.allPresets().find { it.id == savedId } ?: BuiltinProfiles.xboxStandard()
+        val loaded = prefs.getString("layout_v2_${base.id}", null)
+            ?.let { runCatching { com.limelight.rust.ControllerProfileJson.fromJson(it) }.getOrNull() }
+            ?.takeIf { it.components.isNotEmpty() }
+            ?: base
+        mutableStateOf(loaded)
+    }
     var materialPreset by remember { mutableStateOf(ControllerMaterialPreset.FrostedGlass) }
     var controllerOpacity by remember { mutableFloatStateOf(0.85f) }
     val displayHostName = hosts.firstOrNull()?.name ?: activeHostName
@@ -97,13 +107,18 @@ fun MoonlightRootApp(
                     onBack = { navController.popBackStack() },
                 )
             }
+            // `streaming`, `controller_only`, and `remote_desktop` Compose routes are kept only
+            // for future wiring; real sessions run inside `StreamingActivity`. Previously they
+            // silently dropped every touch via empty `{}` lambdas.
             composable("streaming") {
                 StreamingScreen(
                     hostName = displayHostName,
                     profile = activeProfile,
                     material = materialPreset,
                     opacity = controllerOpacity,
-                    onTouchEvent = {},
+                    onTouchEvent = {
+                        android.util.Log.w("MoonlightRust", "Preview StreamingScreen has no active session; launch from Home")
+                    },
                     onOpenStudio = { navController.navigate("studio") },
                     onExit = { navController.popBackStack() },
                 )
@@ -114,14 +129,18 @@ fun MoonlightRootApp(
                     profile = activeProfile,
                     material = materialPreset,
                     opacity = controllerOpacity,
-                    onTouchEvent = {},
+                    onTouchEvent = {
+                        android.util.Log.w("MoonlightRust", "Controller-Only preview has no companion transport")
+                    },
                     onExit = { navController.popBackStack() },
                 )
             }
             composable("remote_desktop") {
                 RemoteDesktopScreen(
                     hostName = displayHostName,
-                    onRelativeMove = { _, _ -> },
+                    onRelativeMove = { _, _ ->
+                        android.util.Log.w("MoonlightRust", "Preview RemoteDesktopScreen has no active session")
+                    },
                     onMouseButton = { _, _ -> },
                     onScroll = {},
                     onInvokeKeyboard = {},
@@ -137,6 +156,12 @@ fun MoonlightRootApp(
                         activeProfile = p
                         materialPreset = m
                         controllerOpacity = o
+                        // Persist using the same schema v2 key LiveStreamControllerOverlay loads.
+                        ctx.getSharedPreferences("moonlight_rust_controller_layouts", android.content.Context.MODE_PRIVATE)
+                            .edit()
+                            .putString("layout_v2_${p.id}", com.limelight.rust.ControllerProfileJson.toRustJson(p))
+                            .putString("active_profile_id", p.id)
+                            .apply()
                     },
                     onBack = { navController.popBackStack() },
                 )

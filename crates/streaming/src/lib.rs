@@ -1,5 +1,9 @@
 //! Rust RTP video & audio depacketization foundation (incremental replacement for `moonlight-common-c`).
 
+pub mod session_runner;
+
+pub use session_runner::{StreamRuntimeStats, UdpAudioReceiver, UdpVideoReceiver};
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]

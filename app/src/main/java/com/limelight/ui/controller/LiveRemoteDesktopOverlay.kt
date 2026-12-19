@@ -45,10 +45,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import android.preference.PreferenceManager
 import androidx.compose.ui.platform.LocalContext
-import com.limelight.binding.audio.AndroidAudioRenderer
-import com.limelight.nvstream.NvConnection
-import com.limelight.nvstream.input.KeyboardPacket
-import com.limelight.nvstream.input.MouseButtonPacket
+import com.limelight.platform.AudioMuteState
+import com.limelight.platform.InputProtocolConstants
+import com.limelight.platform.StreamInputSink
+import com.limelight.platform.StreamTouchpadController
 import com.limelight.ui.shaders.lunarGlassSurface
 import com.limelight.ui.theme.LocalLunarPalette
 import com.limelight.ui.theme.LunarAppearance
@@ -68,15 +68,18 @@ import kotlin.math.roundToInt
  */
 @Composable
 fun LiveRemoteDesktopOverlay(
-    connProvider: () -> NvConnection?,
+    connProvider: () -> StreamInputSink?,
+    touchpadController: StreamTouchpadController? = null,
     onToggleKeyboard: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
     val context = LocalContext.current
+    val touchpad = remember(touchpadController) { touchpadController ?: StreamTouchpadController(connProvider) }
     var controlsVisible by remember { mutableStateOf(true) }
     var menuExpanded by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var sensitivity by remember { mutableFloatStateOf(1.35f) }
+    touchpad.sensitivity = sensitivity
     var audioOnServer by remember {
         mutableStateOf(
             PreferenceManager.getDefaultSharedPreferences(context)
@@ -91,43 +94,48 @@ fun LiveRemoteDesktopOverlay(
 
     fun currentMods(): Byte {
         var m = 0
-        if (shiftHeld) m = m or KeyboardPacket.MODIFIER_SHIFT.toInt()
-        if (ctrlHeld) m = m or KeyboardPacket.MODIFIER_CTRL.toInt()
-        if (altHeld) m = m or KeyboardPacket.MODIFIER_ALT.toInt()
-        if (winHeld) m = m or KeyboardPacket.MODIFIER_META.toInt()
+        if (shiftHeld) m = m or InputProtocolConstants.MODIFIER_SHIFT.toInt()
+        if (ctrlHeld) m = m or InputProtocolConstants.MODIFIER_CTRL.toInt()
+        if (altHeld) m = m or InputProtocolConstants.MODIFIER_ALT.toInt()
+        if (winHeld) m = m or InputProtocolConstants.MODIFIER_META.toInt()
         return m.toByte()
     }
 
     fun releaseAllDesktopInputs() {
         val c = connProvider()
         if (ctrlHeld) {
-            c?.sendKeyboardInput((0x8000 or 0xA2).toShort(), KeyboardPacket.KEY_UP, 0, 0)
+            c?.sendKeyboardInput((0x8000 or 0xA2).toShort(), InputProtocolConstants.KEY_UP, 0, 0)
             ctrlHeld = false
         }
         if (shiftHeld) {
-            c?.sendKeyboardInput((0x8000 or 0xA0).toShort(), KeyboardPacket.KEY_UP, 0, 0)
+            c?.sendKeyboardInput((0x8000 or 0xA0).toShort(), InputProtocolConstants.KEY_UP, 0, 0)
             shiftHeld = false
         }
         if (altHeld) {
-            c?.sendKeyboardInput((0x8000 or 0xA4).toShort(), KeyboardPacket.KEY_UP, 0, 0)
+            c?.sendKeyboardInput((0x8000 or 0xA4).toShort(), InputProtocolConstants.KEY_UP, 0, 0)
             altHeld = false
         }
         if (winHeld) {
-            c?.sendKeyboardInput((0x8000 or 0x5B).toShort(), KeyboardPacket.KEY_UP, 0, 0)
+            c?.sendKeyboardInput((0x8000 or 0x5B).toShort(), InputProtocolConstants.KEY_UP, 0, 0)
             winHeld = false
         }
-        c?.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT)
-        c?.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT)
-        c?.sendMouseButtonUp(MouseButtonPacket.BUTTON_MIDDLE)
+        c?.sendMouseButtonUp(InputProtocolConstants.MOUSE_LEFT)
+        c?.sendMouseButtonUp(InputProtocolConstants.MOUSE_RIGHT)
+        c?.sendMouseButtonUp(InputProtocolConstants.MOUSE_MIDDLE)
+    }
+
+    fun dropWarn() {
+        com.limelight.platform.StreamDiagnostics.inc(com.limelight.platform.StreamDiagnostics.Counter.SINK_UNAVAILABLE_DROPS)
+        com.limelight.platform.StreamDiagnostics.warnRateLimited("rd_sink_null", "RemoteDesktop input DROPPED: sink unavailable (state=${com.limelight.platform.StreamDiagnostics.sessionState})")
     }
 
     fun sendShortcut(vararg vks: Int) {
-        val c = connProvider() ?: return
+        val c = connProvider() ?: run { dropWarn(); return }
         for (vk in vks) {
-            c.sendKeyboardInput((0x8000 or vk).toShort(), KeyboardPacket.KEY_DOWN, currentMods(), 0)
+            c.sendKeyboardInput((0x8000 or vk).toShort(), InputProtocolConstants.KEY_DOWN, currentMods(), 0)
         }
         for (vk in vks.reversed()) {
-            c.sendKeyboardInput((0x8000 or vk).toShort(), KeyboardPacket.KEY_UP, currentMods(), 0)
+            c.sendKeyboardInput((0x8000 or vk).toShort(), InputProtocolConstants.KEY_UP, currentMods(), 0)
         }
     }
 
@@ -146,34 +154,68 @@ fun LiveRemoteDesktopOverlay(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(sensitivity) {
-                            detectTapGestures(
-                                onTap = {
-                                    connProvider()?.sendMouseButtonDown(MouseButtonPacket.BUTTON_LEFT)
-                                    connProvider()?.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT)
-                                },
-                                onDoubleTap = {
-                                    val c = connProvider() ?: return@detectTapGestures
-                                    c.sendMouseButtonDown(MouseButtonPacket.BUTTON_LEFT)
-                                    c.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT)
-                                    c.sendMouseButtonDown(MouseButtonPacket.BUTTON_LEFT)
-                                    c.sendMouseButtonUp(MouseButtonPacket.BUTTON_LEFT)
-                                },
-                                onLongPress = {
-                                    connProvider()?.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT)
-                                    connProvider()?.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT)
-                                },
-                            )
-                        }
-                        .pointerInput(sensitivity) {
-                            detectDragGestures { change, dragAmount ->
-                                change.consume()
-                                val dx = (dragAmount.x * sensitivity).roundToInt()
-                                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-                                val dy = (dragAmount.y * sensitivity).roundToInt()
-                                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-                                if (dx.toInt() != 0 || dy.toInt() != 0) {
-                                    connProvider()?.sendMouseMove(dx, dy)
+                        .pointerInput(touchpad) {
+                            val pointers = mutableMapOf<androidx.compose.ui.input.pointer.PointerId, androidx.compose.ui.geometry.Offset>()
+                            var primary: androidx.compose.ui.input.pointer.PointerId? = null
+                            var downPos = androidx.compose.ui.geometry.Offset.Zero
+                            var downTime = 0L
+                            var moved = false
+                            var maxPointers = 0
+
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    for (c in ev.changes) {
+                                        if (c.pressed && !c.previousPressed) {
+                                            pointers[c.id] = c.position
+                                            if (primary == null) {
+                                                primary = c.id
+                                                downPos = c.position
+                                                downTime = c.uptimeMillis
+                                                moved = false
+                                                maxPointers = 1
+                                            } else if (pointers.size > maxPointers) {
+                                                maxPointers = pointers.size
+                                            }
+                                            c.consume()
+                                        } else if (c.pressed && c.previousPressed) {
+                                            val prev = pointers[c.id] ?: c.position
+                                            pointers[c.id] = c.position
+                                            if (c.id == primary) {
+                                                val dx = c.position.x - prev.x
+                                                val dy = c.position.y - prev.y
+                                                if (!moved && kotlin.math.hypot(c.position.x - downPos.x, c.position.y - downPos.y) > 14f) {
+                                                    moved = true
+                                                }
+                                                if (moved) {
+                                                    if (pointers.size >= 2) {
+                                                        touchpad.sendScrollDelta(dx, dy)
+                                                    } else {
+                                                        touchpad.sendRelativeMove(dx, dy)
+                                                    }
+                                                }
+                                            }
+                                            c.consume()
+                                        } else if (!c.pressed && c.previousPressed) {
+                                            pointers.remove(c.id)
+                                            if (pointers.isEmpty()) {
+                                                val elapsed = c.uptimeMillis - downTime
+                                                if (!moved && elapsed < 280L) {
+                                                    if (maxPointers >= 2) {
+                                                        touchpad.sendRightClick()
+                                                    } else {
+                                                        touchpad.sendLeftClick()
+                                                    }
+                                                }
+                                                primary = null
+                                                moved = false
+                                                maxPointers = 0
+                                            } else if (c.id == primary) {
+                                                primary = pointers.keys.firstOrNull()
+                                            }
+                                            c.consume()
+                                        }
+                                    }
                                 }
                             }
                         },
@@ -289,7 +331,7 @@ fun LiveRemoteDesktopOverlay(
                                 ctrlHeld = !ctrlHeld
                                 connProvider()?.sendKeyboardInput(
                                     (0x8000 or 0xA2).toShort(),
-                                    if (ctrlHeld) KeyboardPacket.KEY_DOWN else KeyboardPacket.KEY_UP,
+                                    if (ctrlHeld) InputProtocolConstants.KEY_DOWN else InputProtocolConstants.KEY_UP,
                                     currentMods(),
                                     0,
                                 )
@@ -302,7 +344,7 @@ fun LiveRemoteDesktopOverlay(
                                 shiftHeld = !shiftHeld
                                 connProvider()?.sendKeyboardInput(
                                     (0x8000 or 0xA0).toShort(),
-                                    if (shiftHeld) KeyboardPacket.KEY_DOWN else KeyboardPacket.KEY_UP,
+                                    if (shiftHeld) InputProtocolConstants.KEY_DOWN else InputProtocolConstants.KEY_UP,
                                     currentMods(),
                                     0,
                                 )
@@ -315,7 +357,7 @@ fun LiveRemoteDesktopOverlay(
                                 altHeld = !altHeld
                                 connProvider()?.sendKeyboardInput(
                                     (0x8000 or 0xA4).toShort(),
-                                    if (altHeld) KeyboardPacket.KEY_DOWN else KeyboardPacket.KEY_UP,
+                                    if (altHeld) InputProtocolConstants.KEY_DOWN else InputProtocolConstants.KEY_UP,
                                     currentMods(),
                                     0,
                                 )
@@ -328,7 +370,7 @@ fun LiveRemoteDesktopOverlay(
                                 winHeld = !winHeld
                                 connProvider()?.sendKeyboardInput(
                                     (0x8000 or 0x5B).toShort(),
-                                    if (winHeld) KeyboardPacket.KEY_DOWN else KeyboardPacket.KEY_UP,
+                                    if (winHeld) InputProtocolConstants.KEY_DOWN else InputProtocolConstants.KEY_UP,
                                     currentMods(),
                                     0,
                                 )
@@ -350,9 +392,9 @@ fun LiveRemoteDesktopOverlay(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         listOf(
-                            "Left" to MouseButtonPacket.BUTTON_LEFT,
-                            "Middle" to MouseButtonPacket.BUTTON_MIDDLE,
-                            "Right" to MouseButtonPacket.BUTTON_RIGHT,
+                            "Left" to InputProtocolConstants.MOUSE_LEFT,
+                            "Middle" to InputProtocolConstants.MOUSE_MIDDLE,
+                            "Right" to InputProtocolConstants.MOUSE_RIGHT,
                         ).forEach { (label, btn) ->
                             Box(
                                 modifier = Modifier
@@ -411,7 +453,7 @@ fun LiveRemoteDesktopOverlay(
                             selected = !audioOnServer,
                             onClick = {
                                 audioOnServer = false
-                                AndroidAudioRenderer.clientAudioMuted = false
+                                AudioMuteState.clientAudioMuted = false
                                 PreferenceManager.getDefaultSharedPreferences(context)
                                     .edit().putBoolean("checkbox_host_audio", false).apply()
                             },
@@ -421,7 +463,7 @@ fun LiveRemoteDesktopOverlay(
                             selected = audioOnServer,
                             onClick = {
                                 audioOnServer = true
-                                AndroidAudioRenderer.clientAudioMuted = true
+                                AudioMuteState.clientAudioMuted = true
                                 PreferenceManager.getDefaultSharedPreferences(context)
                                     .edit().putBoolean("checkbox_host_audio", true).apply()
                             },
