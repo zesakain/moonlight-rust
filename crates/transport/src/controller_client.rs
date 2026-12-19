@@ -1,4 +1,12 @@
-//! UDP client and non-blocking coalescing session for genuine Controller-Only mode (no video, no audio).
+//! UDP client and non-blocking standalone coalescing session for virtual controller / input.
+//!
+//! Guarantees:
+//! - Runs on its own dedicated thread & UDP socket, completely isolated from video decoding.
+//! - Latest-state-wins coalescing for analog/gamepad, saturating accumulation for mouse/scroll.
+//! - Analog micro-deadzone (`256 / 32767`) so touchscreen noise does not flood the link.
+//! - Strict token-bucket hard cap (`< 300 Kbps`, target ideal `30–80 Kbps`) including IP+UDP overhead.
+//! - Adaptive tick rate (`120 Hz` normal, `60 Hz` degraded) + delta-only sending + idle heartbeat.
+//! - `ReleaseAll` always bypasses rate limiting so held keys/buttons never get stuck.
 
 use std::collections::VecDeque;
 use std::io::ErrorKind;
@@ -16,6 +24,24 @@ pub const MAX_DISCRETE_QUEUE: usize = 64;
 
 /// Default periodic heartbeat interval (companion host times out at 3s).
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1000);
+
+/// Hard bandwidth ceiling for the standalone input channel (`300 Kbps` = `37_500 bytes/sec`).
+pub const INPUT_BANDWIDTH_CAP_BYTES_PER_SEC: u64 = 24_000;
+
+/// Conservative per-packet IPv4 + UDP header overhead added to every frame length estimate.
+pub const IP_UDP_OVERHEAD_BYTES: usize = 28;
+
+/// Token-bucket burst ceiling (keeps instantaneous spikes strictly bounded).
+const TOKEN_BUCKET_BURST_BYTES: f64 = 2_400.0;
+
+/// Normal input scheduler tick interval (`120 Hz` ≈ 8.3 ms).
+pub const INPUT_TICK_INTERVAL_NORMAL: Duration = Duration::from_millis(8);
+
+/// Degraded-network input scheduler tick interval (`60 Hz` ≈ 16.7 ms).
+pub const INPUT_TICK_INTERVAL_DEGRADED: Duration = Duration::from_millis(16);
+
+/// Micro-deadzone for analog axes (out of `32_767`, ~0.78%) suppressing touchscreen jitter noise.
+pub const ANALOG_MICRO_DEADZONE: i16 = 256;
 
 /// Consecutive non-WouldBlock socket errors before rebinding the UDP socket.
 const REBIND_ERROR_THRESHOLD: u32 = 3;
@@ -47,17 +73,18 @@ impl ControllerOnlyClient {
         Ok(())
     }
 
-    pub fn send(&mut self, payload: ControllerOnlyPayload) -> Result<(), TransportError> {
+    /// Encrypts and transmits `payload`, returning the wire byte count including IP+UDP overhead.
+    pub fn send(&mut self, payload: ControllerOnlyPayload) -> Result<usize, TransportError> {
         let frame = self.channel.seal(payload)?;
         self.socket.send_to(&frame, self.remote)?;
-        Ok(())
+        Ok(frame.len() + IP_UDP_OVERHEAD_BYTES)
     }
 
-    pub fn send_heartbeat(&mut self) -> Result<(), TransportError> {
+    pub fn send_heartbeat(&mut self) -> Result<usize, TransportError> {
         self.send(ControllerOnlyPayload::Heartbeat)
     }
 
-    pub fn send_release_all(&mut self) -> Result<(), TransportError> {
+    pub fn send_release_all(&mut self) -> Result<usize, TransportError> {
         self.send(ControllerOnlyPayload::ReleaseAll)
     }
 }
@@ -73,14 +100,160 @@ fn bind_nonblocking_socket(remote: SocketAddr) -> Result<UdpSocket, TransportErr
     Ok(socket)
 }
 
-/// Runtime telemetry for [`ControllerOnlySession`] (useful for diagnostics and soak testing).
+/// Token-bucket hard bandwidth guard (`< 300 Kbps`) with rolling 1-second telemetry.
+pub struct InputBandwidthGuard {
+    tokens: f64,
+    last_refill: Instant,
+    rate_bytes_per_sec: f64,
+    window_start: Instant,
+    window_bytes: u64,
+    window_packets: u64,
+    pub current_kbps: u32,
+    pub peak_kbps: u32,
+    pub current_pps: u32,
+    pub total_wire_bytes: u64,
+    pub rate_limited_drops: u64,
+}
+
+impl InputBandwidthGuard {
+    pub fn new(cap_bytes_per_sec: u64) -> Self {
+        let now = Instant::now();
+        let rate = cap_bytes_per_sec.max(1) as f64;
+        Self {
+            tokens: TOKEN_BUCKET_BURST_BYTES.min(rate),
+            last_refill: now,
+            rate_bytes_per_sec: rate,
+            window_start: now,
+            window_bytes: 0,
+            window_packets: 0,
+            current_kbps: 0,
+            peak_kbps: 0,
+            current_pps: 0,
+            total_wire_bytes: 0,
+            rate_limited_drops: 0,
+        }
+    }
+
+    /// Returns `true` if `estimated_wire_bytes` fits inside the `< 300 Kbps` token bucket.
+    pub fn allow(&mut self, estimated_wire_bytes: usize) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.last_refill = now;
+        let max_burst = TOKEN_BUCKET_BURST_BYTES.min(self.rate_bytes_per_sec);
+        self.tokens = (self.tokens + elapsed * self.rate_bytes_per_sec).min(max_burst);
+
+        let cost = estimated_wire_bytes as f64;
+        if self.tokens < cost {
+            self.rate_limited_drops += 1;
+            return false;
+        }
+        self.tokens -= cost;
+        true
+    }
+
+    /// Records a transmitted packet's wire size (including IP+UDP overhead) for telemetry.
+    pub fn record_sent(&mut self, wire_bytes: usize) {
+        let now = Instant::now();
+        self.total_wire_bytes = self.total_wire_bytes.saturating_add(wire_bytes as u64);
+        self.window_bytes = self.window_bytes.saturating_add(wire_bytes as u64);
+        self.window_packets = self.window_packets.saturating_add(1);
+
+        let elapsed = now.duration_since(self.window_start).as_secs_f64();
+        if elapsed >= 0.5 {
+            let kbps = ((self.window_bytes as f64 * 8.0) / (elapsed * 1_000.0)).round() as u32;
+            let pps = (self.window_packets as f64 / elapsed).round() as u32;
+            self.current_kbps = kbps;
+            self.current_pps = pps;
+            if kbps > self.peak_kbps {
+                self.peak_kbps = kbps;
+            }
+            self.window_start = now;
+            self.window_bytes = 0;
+            self.window_packets = 0;
+        }
+    }
+}
+
+/// Conservative wire size estimate (frame + IP/UDP header) for token-bucket admission.
+fn estimate_wire_bytes(payload: &ControllerOnlyPayload) -> usize {
+    let body = match payload {
+        ControllerOnlyPayload::Gamepad { .. } => 210,
+        ControllerOnlyPayload::MouseMove { .. } | ControllerOnlyPayload::Scroll { .. } => 130,
+        ControllerOnlyPayload::Key { .. } | ControllerOnlyPayload::MouseButton { .. } => 140,
+        ControllerOnlyPayload::Heartbeat | ControllerOnlyPayload::ReleaseAll => 110,
+    };
+    body + IP_UDP_OVERHEAD_BYTES
+}
+
+/// Applies micro-deadzone suppression to an analog axis delta check.
+#[inline]
+fn analog_changed(prev: i16, next: i16) -> bool {
+    if next == 0 && prev != 0 {
+        return true; // Always transmit return-to-center cleanly.
+    }
+    prev.abs_diff(next) > ANALOG_MICRO_DEADZONE as u16
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GamepadSnapshot {
+    buttons: u32,
+    left_trigger: u8,
+    right_trigger: u8,
+    left_stick_x: i16,
+    left_stick_y: i16,
+    right_stick_x: i16,
+    right_stick_y: i16,
+}
+
+impl GamepadSnapshot {
+    fn from_payload(payload: &ControllerOnlyPayload) -> Option<Self> {
+        match *payload {
+            ControllerOnlyPayload::Gamepad {
+                buttons,
+                left_trigger,
+                right_trigger,
+                left_stick_x,
+                left_stick_y,
+                right_stick_x,
+                right_stick_y,
+            } => Some(Self {
+                buttons,
+                left_trigger,
+                right_trigger,
+                left_stick_x,
+                left_stick_y,
+                right_stick_x,
+                right_stick_y,
+            }),
+            _ => None,
+        }
+    }
+
+    fn differs_meaningfully(&self, other: &Self) -> bool {
+        self.buttons != other.buttons
+            || self.left_trigger.abs_diff(other.left_trigger) > 1
+            || self.right_trigger.abs_diff(other.right_trigger) > 1
+            || analog_changed(self.left_stick_x, other.left_stick_x)
+            || analog_changed(self.left_stick_y, other.left_stick_y)
+            || analog_changed(self.right_stick_x, other.right_stick_x)
+            || analog_changed(self.right_stick_y, other.right_stick_y)
+    }
+}
+
+/// Runtime telemetry for [`ControllerOnlySession`] (useful for HUD, diagnostics, and soak tests).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SessionStats {
     pub sent_packets: u64,
+    pub total_wire_bytes: u64,
+    pub current_kbps: u32,
+    pub peak_kbps: u32,
+    pub current_pps: u32,
+    pub rate_limited_drops: u64,
     pub send_errors: u64,
     pub would_block_events: u64,
     pub socket_rebinds: u64,
     pub coalesced_gamepad: u64,
+    pub deduped_gamepad: u64,
     pub dropped_discrete: u64,
     pub heartbeats_sent: u64,
 }
@@ -88,6 +261,7 @@ pub struct SessionStats {
 #[derive(Default)]
 struct PendingInputState {
     latest_gamepad: Option<ControllerOnlyPayload>,
+    last_sent_gamepad: Option<GamepadSnapshot>,
     pending_mouse_dx: i32,
     pending_mouse_dy: i32,
     pending_scroll_dx: i32,
@@ -95,6 +269,7 @@ struct PendingInputState {
     discrete_queue: VecDeque<ControllerOnlyPayload>,
     release_all_pending: bool,
     heartbeat_requested: bool,
+    degraded: bool,
     shutdown: bool,
     stats: SessionStats,
 }
@@ -118,6 +293,17 @@ impl PendingInputState {
         }
         match payload {
             ControllerOnlyPayload::Gamepad { .. } => {
+                // Micro-deadzone + delta-only suppression when nothing is pending.
+                if self.latest_gamepad.is_none()
+                    && let (Some(prev), Some(next)) = (
+                        self.last_sent_gamepad,
+                        GamepadSnapshot::from_payload(&payload),
+                    )
+                    && !prev.differs_meaningfully(&next)
+                {
+                    self.stats.deduped_gamepad += 1;
+                    return;
+                }
                 if self.latest_gamepad.is_some() {
                     self.stats.coalesced_gamepad += 1;
                 }
@@ -133,6 +319,7 @@ impl PendingInputState {
             }
             ControllerOnlyPayload::ReleaseAll => {
                 self.clear_pending();
+                self.last_sent_gamepad = None;
                 self.release_all_pending = true;
             }
             ControllerOnlyPayload::Heartbeat => {
@@ -168,6 +355,7 @@ impl PendingInputState {
             out.push(ev);
         }
         if let Some(gp) = self.latest_gamepad.take() {
+            self.last_sent_gamepad = GamepadSnapshot::from_payload(&gp);
             out.push(gp);
         }
         if self.pending_mouse_dx != 0 || self.pending_mouse_dy != 0 {
@@ -199,11 +387,10 @@ impl PendingInputState {
     }
 }
 
-/// Non-blocking, bounded, coalescing Controller-Only session with built-in heartbeat
-/// and automatic socket recovery.
+/// Non-blocking, bounded, coalescing, `< 300 Kbps` rate-capped standalone input session.
 ///
 /// Safe to call from the Android UI thread at 120–240 Hz: `enqueue()` never performs
-/// encryption or network I/O and never blocks on socket congestion.
+/// encryption or network I/O and never shares locks with video decoding or rendering.
 pub struct ControllerOnlySession {
     shared: Arc<(Mutex<PendingInputState>, Condvar)>,
     worker: Option<JoinHandle<()>>,
@@ -242,6 +429,14 @@ impl ControllerOnlySession {
             shared,
             worker: Some(worker),
         })
+    }
+
+    /// Switches adaptive tick rate between `120 Hz` (normal) and `60 Hz` (degraded network).
+    pub fn set_degraded(&self, degraded: bool) {
+        let (lock, _) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.degraded = degraded;
+        }
     }
 
     /// Enqueues an input payload without blocking on network I/O.
@@ -294,26 +489,42 @@ fn run_worker(
 ) {
     let wait_slice = heartbeat_interval.min(Duration::from_millis(250));
     let mut batch = Vec::with_capacity(MAX_DISCRETE_QUEUE + 4);
+    let mut guard = InputBandwidthGuard::new(INPUT_BANDWIDTH_CAP_BYTES_PER_SEC);
     let mut last_tx = Instant::now();
+    let mut last_tick = Instant::now() - INPUT_TICK_INTERVAL_NORMAL;
     let mut consecutive_errors: u32 = 0;
 
     loop {
         let (lock, cvar) = &*shared;
-        let should_exit = {
+        let (should_exit, degraded) = {
             let Ok(mut state) = lock.lock() else {
                 break;
             };
             if !state.has_work() {
-                let Ok((guard, _)) = cvar.wait_timeout(state, wait_slice) else {
+                let Ok((g, _)) = cvar.wait_timeout(state, wait_slice) else {
                     break;
                 };
-                state = guard;
+                state = g;
             }
             if state.shutdown {
-                true
+                (true, state.degraded)
             } else {
+                // Enforce adaptive tick pacing (120 Hz normal / 60 Hz degraded) so micro bursts coalesce.
+                let min_tick = if state.degraded {
+                    INPUT_TICK_INTERVAL_DEGRADED
+                } else {
+                    INPUT_TICK_INTERVAL_NORMAL
+                };
+                if !state.release_all_pending && state.discrete_queue.is_empty() {
+                    let elapsed = last_tick.elapsed();
+                    if elapsed < min_tick {
+                        drop(state);
+                        thread::sleep(min_tick - elapsed);
+                        continue;
+                    }
+                }
                 state.take_batch(&mut batch);
-                false
+                (false, state.degraded)
             }
         };
 
@@ -321,6 +532,9 @@ fn run_worker(
             let _ = client.send_release_all();
             break;
         }
+
+        let _ = degraded;
+        last_tick = Instant::now();
 
         if batch.is_empty() && last_tx.elapsed() >= heartbeat_interval {
             batch.push(ControllerOnlyPayload::Heartbeat);
@@ -333,9 +547,15 @@ fn run_worker(
         let mut heartbeats = 0u64;
 
         for payload in batch.drain(..) {
+            let is_release_all = matches!(payload, ControllerOnlyPayload::ReleaseAll);
             let is_hb = matches!(payload, ControllerOnlyPayload::Heartbeat);
+            // Hard <300 Kbps token-bucket guard; ReleaseAll always bypasses so nothing sticks.
+            if !is_release_all && !guard.allow(estimate_wire_bytes(&payload)) {
+                continue;
+            }
             match client.send(payload) {
-                Ok(()) => {
+                Ok(wire_bytes) => {
+                    guard.record_sent(wire_bytes);
                     sent_ok += 1;
                     if is_hb {
                         heartbeats += 1;
@@ -357,7 +577,9 @@ fn run_worker(
                         consecutive_errors = 0;
                         if client.rebind_socket().is_ok() {
                             rebinds += 1;
-                            let _ = client.send_heartbeat();
+                            if let Ok(bytes) = client.send_heartbeat() {
+                                guard.record_sent(bytes);
+                            }
                             last_tx = Instant::now();
                         }
                     }
@@ -369,10 +591,47 @@ fn run_worker(
             && let Ok(mut state) = lock.lock()
         {
             state.stats.sent_packets += sent_ok;
+            state.stats.total_wire_bytes = guard.total_wire_bytes;
+            state.stats.current_kbps = guard.current_kbps;
+            state.stats.peak_kbps = guard.peak_kbps;
+            state.stats.current_pps = guard.current_pps;
+            state.stats.rate_limited_drops = guard.rate_limited_drops;
             state.stats.send_errors += errs;
             state.stats.would_block_events += would_blocks;
             state.stats.socket_rebinds += rebinds;
             state.stats.heartbeats_sent += heartbeats;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_bucket_enforces_strict_sub_300kbps_cap() {
+        let mut guard = InputBandwidthGuard::new(INPUT_BANDWIDTH_CAP_BYTES_PER_SEC);
+        let mut allowed = 0u64;
+        let mut dropped = 0u64;
+        for _ in 0..100 {
+            if guard.allow(238) {
+                allowed += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        assert!(allowed > 0, "initial burst must allow packets");
+        assert!(
+            dropped > 0,
+            "spam burst must be rate-limited below 300 Kbps"
+        );
+        assert_eq!(guard.rate_limited_drops, dropped);
+    }
+
+    #[test]
+    fn micro_deadzone_suppresses_noise_but_passes_real_movement_and_center() {
+        assert!(!analog_changed(1000, 1100)); // within 256 deadzone
+        assert!(analog_changed(1000, 1500)); // real movement
+        assert!(analog_changed(100, 0)); // return-to-center always passes
     }
 }

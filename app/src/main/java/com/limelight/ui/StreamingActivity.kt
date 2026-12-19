@@ -97,6 +97,8 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var activeStreamBitrateKbps: Int = 0
 
     private var hostAddress: String = ""
+    private var localHostAddress: String? = null
+    private var externalHostAddress: String? = null
     private var httpPort: Int = 47989
     private var httpsPort: Int = 47984
     private var appId: Int = 0
@@ -111,6 +113,8 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         applyImmersiveFullscreen()
 
         hostAddress = intent.getStringExtra("Host") ?: ""
+        localHostAddress = intent.getStringExtra("LocalAddress")?.trim()?.ifBlank { null }
+        externalHostAddress = intent.getStringExtra("ExternalAddress")?.trim()?.ifBlank { null }
         httpPort = intent.getIntExtra("Port", 47989)
         httpsPort = intent.getIntExtra("HttpsPort", 47984)
         appId = intent.getIntExtra("AppId", 0)
@@ -294,6 +298,21 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 val riKeyHex = riAesKey.joinToString("") { "%02x".format(it) }
                 val riKeyId = ByteBuffer.wrap(riAesIv, 0, 4).int
 
+                // Dual-endpoint fast probe (400ms LAN -> automatic Tailscale fallback).
+                // Also runs automatically on every auto-reconnect when switching Wi-Fi <-> cellular.
+                if (!localHostAddress.isNullOrBlank() || !externalHostAddress.isNullOrBlank()) {
+                    val resolved = HostRepository.resolveBestEndpoint(
+                        localAddress = localHostAddress,
+                        externalAddress = externalHostAddress,
+                        fallbackAddress = hostAddress,
+                        httpPort = httpPort,
+                        timeoutMs = 400,
+                    )
+                    if (resolved.isNotBlank() && resolved != hostAddress) {
+                        Log.i(TAG, "Dual-endpoint switched active host: $hostAddress -> $resolved")
+                        hostAddress = resolved
+                    }
+                }
                 val identity = com.limelight.ui.host.ClientIdentity(this).apply { ensureLoaded() }
                 val uniqueId = intent.getStringExtra("UniqueId") ?: "0123456789ABCDEF"
                 val httpClient = NvHttpClient(

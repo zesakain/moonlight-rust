@@ -40,6 +40,7 @@ fun MoonlightRootApp(
     onQuitRunningApp: (String) -> Unit,
     onUnpairHost: (String) -> Unit,
     onRemoveHost: (String) -> Unit,
+    onEditEndpoints: (String) -> Unit = {},
     onTestNetwork: () -> Unit,
     onLandscapeModeChanged: (Boolean) -> Unit,
 ) {
@@ -92,6 +93,7 @@ fun MoonlightRootApp(
                     onQuitRunningApp = onQuitRunningApp,
                     onUnpairHost = onUnpairHost,
                     onRemoveHost = onRemoveHost,
+                    onEditEndpoints = onEditEndpoints,
                     onTestNetwork = onTestNetwork,
                     onOpenStudio = { navController.navigate("studio") },
                     onOpenSettings = { navController.navigate("settings") },

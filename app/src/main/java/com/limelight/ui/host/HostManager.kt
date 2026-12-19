@@ -25,6 +25,8 @@ class HostManager(private val context: Context) {
         val uuid: String,
         val name: String,
         val address: String,
+        val localAddress: String? = null,
+        val externalAddress: String? = null,
         val httpPort: Int = 47989,
         val httpsPort: Int = 47984,
         val macAddress: String? = null,
@@ -77,10 +79,16 @@ class HostManager(private val context: Context) {
         val probed = HostRepository.persistProbedHost(storePath, rawAddress, timeoutMs = 3_500) ?: return null
         val existing = hosts[probed.uniqueId]
         val certPem = existing?.serverCertPem ?: loadSavedServerCertPem(probed.uniqueId)
+        val isLan = isLanAddress(probed.host)
+        val mergedLocal = if (isLan) probed.host else existing?.localAddress ?: existing?.address?.takeIf(::isLanAddress)
+        val mergedExternal = if (!isLan) probed.host else existing?.externalAddress ?: existing?.address?.takeIf { !isLanAddress(it) }
+        val activeAddress = if (isLan) probed.host else (mergedLocal ?: probed.host)
         val merged = ManagedHost(
             uuid = probed.uniqueId,
             name = probed.hostname,
-            address = probed.host,
+            address = activeAddress,
+            localAddress = mergedLocal,
+            externalAddress = mergedExternal,
             httpPort = probed.httpPort,
             httpsPort = probed.httpsPort,
             macAddress = probed.macAddress ?: existing?.macAddress,
@@ -92,6 +100,41 @@ class HostManager(private val context: Context) {
         hosts[merged.uuid] = merged
         onHostsChanged(sortedHosts())
         return merged
+    }
+
+    /**
+     * Updates a host's LAN and Tailscale/WAN addresses independently without duplicating
+     * the host or clearing its UUID pairing / server certificate.
+     */
+    fun updateHostEndpoints(
+        uuid: String,
+        localAddress: String?,
+        externalAddress: String?,
+        onHostsChanged: (List<ManagedHost>) -> Unit,
+    ): Boolean {
+        val existing = hosts[uuid] ?: return false
+        val cleanLocal = localAddress?.trim()?.ifBlank { null }
+        val cleanExternal = externalAddress?.trim()?.ifBlank { null }
+        val preferred = cleanLocal ?: cleanExternal ?: existing.address
+        hosts[uuid] = existing.copy(
+            address = preferred,
+            localAddress = cleanLocal,
+            externalAddress = cleanExternal,
+        )
+        HostRepository.updateHostEndpoints(storePath, uuid, cleanLocal, cleanExternal)
+        onHostsChanged(sortedHosts())
+        return true
+    }
+
+    /** Resolves LAN endpoint first (fast 400ms probe) and falls back cleanly to Tailscale/WAN. */
+    fun resolveActiveAddress(host: ManagedHost, timeoutMs: Int = 400): String {
+        return HostRepository.resolveBestEndpoint(
+            localAddress = host.localAddress,
+            externalAddress = host.externalAddress,
+            fallbackAddress = host.address,
+            httpPort = host.httpPort,
+            timeoutMs = timeoutMs,
+        )
     }
 
     fun removeHost(uuid: String, onHostsChanged: (List<ManagedHost>) -> Unit) {
@@ -130,28 +173,42 @@ class HostManager(private val context: Context) {
     private fun pollAllHostsOnce(onHostsChanged: (List<ManagedHost>) -> Unit) {
         var changed = false
         for (host in hosts.values.toList()) {
-            val probed = HostRepository.persistProbedHost(
+            // Fast 400ms probe selects LAN when home, or falls back to Tailscale automatically when away.
+            val candidateAddr = resolveActiveAddress(host, timeoutMs = 400)
+            var probed = HostRepository.persistProbedHost(
                 storePath,
-                "${host.address}:${host.httpPort}",
-                timeoutMs = 2_500,
+                "$candidateAddr:${host.httpPort}",
+                timeoutMs = 2_000,
             )
+            // If LAN probe passed TCP transiently but /serverinfo failed, retry Tailscale/external endpoint.
+            if (probed == null && !host.externalAddress.isNullOrBlank() && candidateAddr != host.externalAddress) {
+                probed = HostRepository.persistProbedHost(
+                    storePath,
+                    "${host.externalAddress}:${host.httpPort}",
+                    timeoutMs = 2_000,
+                )
+            }
             if (probed != null) {
+                val activeHost = host.copy(
+                    address = probed.host,
+                    localAddress = if (isLanAddress(probed.host)) probed.host else host.localAddress,
+                    externalAddress = if (!isLanAddress(probed.host)) probed.host else host.externalAddress,
+                )
                 var paired = host.paired
-                var runningGame = probed.let { host.runningGameId }
+                var runningGame = host.runningGameId
                 try {
                     // Use strict HTTPS mTLS so HTTP <PairStatus>0</PairStatus> never clobbers a paired host!
-                    val xml = createHttpClient(host).getServerInfoHttpsOnly()
+                    val xml = createHttpClient(activeHost).getServerInfoHttpsOnly()
                     if (xml != null) {
                         val ps = NvHttpClient.extractTag(xml, "PairStatus")
                         if (ps != null) paired = ps == "1"
                         runningGame = NvHttpClient.extractTag(xml, "currentgame")?.toIntOrNull() ?: runningGame
                     } else if (host.serverCertPem != null) {
-                        // Keep paired state if cert exists and host is simply busy/transient
                         paired = host.paired
                     }
                 } catch (_: Exception) {
                 }
-                val updated = host.copy(
+                val updated = activeHost.copy(
                     name = probed.hostname,
                     httpsPort = probed.httpsPort,
                     macAddress = probed.macAddress ?: host.macAddress,
@@ -180,10 +237,17 @@ class HostManager(private val context: Context) {
                 for (i in 0 until arr.length()) {
                     val obj = arr.getJSONObject(i)
                     val uuid = obj.getString("uuid")
+                    val addr = obj.getString("address")
+                    val storedLocal = obj.optString("local_address").takeIf { it.isNotBlank() && it != "null" }
+                    val storedExt = obj.optString("external_address").takeIf { it.isNotBlank() && it != "null" }
+                    val localAddr = storedLocal ?: addr.takeIf(::isLanAddress)
+                    val extAddr = storedExt ?: addr.takeIf { !isLanAddress(it) }
                     hosts[uuid] = ManagedHost(
                         uuid = uuid,
                         name = obj.optString("hostname", "Sunshine Host"),
-                        address = obj.getString("address"),
+                        address = addr,
+                        localAddress = localAddr,
+                        externalAddress = extAddr,
                         httpPort = obj.optInt("http_port", 47989),
                         httpsPort = obj.optInt("https_port", 47984),
                         macAddress = obj.optString("mac_address").ifBlank { null },
@@ -236,11 +300,14 @@ class HostManager(private val context: Context) {
                                 continue
                             }
                             val (addr, port) = parseBestAddress(addressesJson)
+                            val (legacyLocal, legacyRemote) = parseDualAddresses(addressesJson)
                             if (addr != null) {
                                 hosts[uuid] = ManagedHost(
                                     uuid = uuid,
                                     name = name,
                                     address = addr,
+                                    localAddress = legacyLocal ?: addr.takeIf(::isLanAddress),
+                                    externalAddress = legacyRemote ?: addr.takeIf { !isLanAddress(it) },
                                     httpPort = port,
                                     httpsPort = 47984,
                                     macAddress = mac,
@@ -248,7 +315,7 @@ class HostManager(private val context: Context) {
                                     paired = !certPem.isNullOrBlank(),
                                     serverCertPem = certPem,
                                 )
-                                Log.i(TAG, "Migrated legacy host from computers4.db: $name ($addr:$port, paired=${!certPem.isNullOrBlank()})")
+                                Log.i(TAG, "Migrated legacy host from computers4.db: $name ($addr:$port, lan=$legacyLocal, ext=$legacyRemote, paired=${!certPem.isNullOrBlank()})")
                             }
                         }
                     }
@@ -273,6 +340,29 @@ class HostManager(private val context: Context) {
         } catch (_: Exception) {
             null to 47989
         }
+    }
+
+    private fun parseDualAddresses(jsonStr: String): Pair<String?, String?> {
+        return try {
+            val root = JSONObject(jsonStr)
+            val local = root.optJSONObject("local")?.optString("address")?.takeIf { it.isNotBlank() }
+            val remote = root.optJSONObject("remote")?.optString("address")?.takeIf { it.isNotBlank() }
+                ?: root.optJSONObject("manual")?.optString("address")?.takeIf { it.isNotBlank() && !isLanAddress(it) }
+            local to remote
+        } catch (_: Exception) {
+            null to null
+        }
+    }
+
+    private fun isLanAddress(host: String): Boolean {
+        val h = host.trim().lowercase()
+        if (h.endsWith(".local")) return true
+        val parts = h.split('.')
+        if (parts.size != 4) return false
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        // RFC1918 LAN only (excludes Tailscale CGNAT 100.64.0.0/10).
+        return a == 10 || (a == 192 && b == 168) || (a == 172 && b in 16..31)
     }
 
     private fun loadSavedServerCertPem(uuid: String): String? {

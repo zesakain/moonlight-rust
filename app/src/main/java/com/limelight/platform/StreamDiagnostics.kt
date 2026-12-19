@@ -27,6 +27,7 @@ object StreamDiagnostics {
         JNI_INPUT_CALLS("JNI input calls executed"),
         JNI_INPUT_ERRORS("JNI input calls that threw"),
         RUST_ENGINE_FALLBACKS("Rust engine unavailable → Kotlin fallback"),
+        INPUT_RATE_LIMITED_DROPS("input packets capped by <300 Kbps guard"),
         // Audio pipeline
         AUDIO_SETUP_CALLS("audio setup() calls"),
         AUDIO_SETUP_FAILURES("audio setup() failures"),
@@ -70,6 +71,10 @@ object StreamDiagnostics {
     @Volatile var idrRequests: Int = 0
     @Volatile var liveFps: Int = 0
     @Volatile var lastSubmitMs: Float = 0f
+    // Separate standalone input channel telemetry (never mixed with video target bitrate).
+    @Volatile var inputKbps: Int = 0
+    @Volatile var inputPeakKbps: Int = 0
+    @Volatile var inputPps: Int = 0
 
     @Volatile private var lastRenderedAtMs = 0L
     private var frameWindowStartMs = 0L
@@ -95,6 +100,12 @@ object StreamDiagnostics {
 
     fun recordVideoSubmission(durationMs: Float) {
         lastSubmitMs = durationMs
+    }
+
+    fun recordInputBandwidth(kbps: Int, pps: Int) {
+        inputKbps = kbps.coerceAtLeast(0)
+        inputPps = pps.coerceAtLeast(0)
+        if (inputKbps > inputPeakKbps) inputPeakKbps = inputKbps
     }
 
     fun recordRenderedFrame() {
@@ -158,8 +169,9 @@ object StreamDiagnostics {
             val nextFmt = if (nextBitrateKbps < 1000) "${nextBitrateKbps}k" else "${"%.2f".format(nextBitrateKbps / 1000f)}M"
             " · Next: $nextFmt"
         } else ""
+        val inputPart = "In: ${inputKbps}k (${inputPps}pps)"
         return "$resPart · $fpsPart · $videoCodecName$hdrTag$survTag$netTag$recTag\n" +
-            "Target: $rateText$capText · RTT: $rttText · Submit: ${"%.1f".format(lastSubmitMs)}ms · Q: $pending · IDR: $idrRequests$next"
+            "Vid: $rateText$capText · $inputPart · RTT: $rttText · Sub: ${"%.1f".format(lastSubmitMs)}ms · Q: $pending · IDR: $idrRequests$next"
     }
 
     fun inc(counter: Counter, by: Long = 1L) {
@@ -187,6 +199,9 @@ object StreamDiagnostics {
         idrRequests = 0
         liveFps = 0
         lastSubmitMs = 0f
+        inputKbps = 0
+        inputPeakKbps = 0
+        inputPps = 0
         lastRenderedAtMs = 0L
         frameWindowStartMs = 0L
         frameWindowCount = 0
