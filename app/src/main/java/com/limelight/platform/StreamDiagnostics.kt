@@ -53,6 +53,63 @@ object StreamDiagnostics {
     @Volatile
     var audioTrackInfo: String = "none"
 
+    // Live video & network metrics for the in-stream Performance Overlay
+    @Volatile var videoWidth: Int = 0
+    @Volatile var videoHeight: Int = 0
+    @Volatile var videoTargetFps: Int = 0
+    @Volatile var videoBitrateKbps: Int = 0
+    @Volatile var videoCodecName: String = "—"
+    @Volatile var hdrActive: Boolean = false
+    @Volatile var liveFps: Int = 0
+    @Volatile var lastDecodeMs: Float = 0f
+
+    private var frameWindowStartMs = 0L
+    private var frameWindowCount = 0
+
+    fun recordVideoConfig(width: Int, height: Int, targetFps: Int, bitrateKbps: Int, codec: String, hdr: Boolean) {
+        videoWidth = width
+        videoHeight = height
+        videoTargetFps = targetFps
+        videoBitrateKbps = bitrateKbps
+        videoCodecName = codec
+        hdrActive = hdr
+    }
+
+    fun recordVideoFrame(decodeDurationMs: Float) {
+        lastDecodeMs = decodeDurationMs
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (frameWindowStartMs == 0L) {
+            frameWindowStartMs = now
+            frameWindowCount = 1
+            return
+        }
+        frameWindowCount++
+        val elapsed = now - frameWindowStartMs
+        if (elapsed >= 1000L) {
+            liveFps = ((frameWindowCount * 1000L) / elapsed).toInt()
+            frameWindowStartMs = now
+            frameWindowCount = 0
+        }
+    }
+
+    fun perfOverlayText(): String {
+        val rttPacked = try { MoonBridge.getEstimatedRttInfo() } catch (_: Throwable) { -1L }
+        val rttText = if (rttPacked >= 0L) {
+            val rtt = (rttPacked ushr 32).toInt()
+            val jitter = (rttPacked and 0xFFFF_FFFFL).toInt()
+            "${rtt}ms (±${jitter}ms)"
+        } else {
+            "—"
+        }
+        val pending = try { MoonBridge.getPendingVideoFrames() } catch (_: Throwable) { 0 }
+        val hdrTag = if (hdrActive) " HDR" else ""
+        val fpsPart = if (videoTargetFps > 0) "$liveFps/$videoTargetFps FPS" else "$liveFps FPS"
+        val resPart = if (videoWidth > 0) "${videoWidth}×${videoHeight}" else "—"
+        val mbps = videoBitrateKbps / 1000f
+        return "$resPart · $fpsPart · $videoCodecName$hdrTag\n" +
+            "Bitrate: ${"%.1f".format(mbps)} Mbps · RTT: $rttText · Dec: ${"%.1f".format(lastDecodeMs)}ms · Q: $pending"
+    }
+
     fun inc(counter: Counter, by: Long = 1L) {
         counters.getValue(counter).addAndGet(by)
     }
@@ -64,6 +121,16 @@ object StreamDiagnostics {
         transitions.clear()
         sessionState = "IDLE"
         audioTrackInfo = "none"
+        videoWidth = 0
+        videoHeight = 0
+        videoTargetFps = 0
+        videoBitrateKbps = 0
+        videoCodecName = "—"
+        hdrActive = false
+        liveFps = 0
+        lastDecodeMs = 0f
+        frameWindowStartMs = 0L
+        frameWindowCount = 0
     }
 
     fun transition(state: String, detail: String = "") {

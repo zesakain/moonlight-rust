@@ -248,10 +248,43 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 val videoFormats = when {
                     isControllerOnly -> MoonBridge.VIDEO_FORMAT_H264
                     settings.videoCodec == "neverh265" -> MoonBridge.VIDEO_FORMAT_H264
-                    settings.videoCodec == "forceh265" -> MoonBridge.VIDEO_FORMAT_H265
-                    settings.videoCodec == "forceav1" -> MoonBridge.VIDEO_FORMAT_AV1_MAIN8
-                    else -> MoonBridge.VIDEO_FORMAT_H264 or MoonBridge.VIDEO_FORMAT_H265
+                    settings.videoCodec == "forceh265" ->
+                        if (settings.enableHdr) {
+                            MoonBridge.VIDEO_FORMAT_H265 or MoonBridge.VIDEO_FORMAT_H265_MAIN10
+                        } else {
+                            MoonBridge.VIDEO_FORMAT_H265
+                        }
+                    settings.videoCodec == "forceav1" ->
+                        if (settings.enableHdr) {
+                            MoonBridge.VIDEO_FORMAT_AV1_MAIN8 or MoonBridge.VIDEO_FORMAT_AV1_MAIN10
+                        } else {
+                            MoonBridge.VIDEO_FORMAT_AV1_MAIN8
+                        }
+                    else -> {
+                        val base = MoonBridge.VIDEO_FORMAT_H264 or MoonBridge.VIDEO_FORMAT_H265
+                        if (settings.enableHdr) base or MoonBridge.VIDEO_FORMAT_H265_MAIN10 else base
+                    }
                 }
+
+                val colorSpace = if (!isControllerOnly && settings.enableHdr) {
+                    MoonBridge.COLORSPACE_REC_2020
+                } else {
+                    MoonBridge.COLORSPACE_REC_709
+                }
+                val colorRange = if (!isControllerOnly && settings.enableHdr) {
+                    MoonBridge.COLOR_RANGE_FULL
+                } else {
+                    MoonBridge.COLOR_RANGE_LIMITED
+                }
+
+                StreamDiagnostics.recordVideoConfig(
+                    width = reqWidth,
+                    height = reqHeight,
+                    targetFps = reqFps,
+                    bitrateKbps = reqBitrate,
+                    codec = if (isControllerOnly) "NO-DECODE" else settings.videoCodec.uppercase(),
+                    hdr = !isControllerOnly && settings.enableHdr,
+                )
 
                 val err = MoonBridge.startConnection(
                     hostAddress,
@@ -271,8 +304,8 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                     riAesKey,
                     riAesIv,
                     0,
-                    MoonBridge.COLORSPACE_REC_709,
-                    MoonBridge.COLOR_RANGE_LIMITED,
+                    colorSpace,
+                    colorRange,
                 )
                 if (err != 0 && !streamStopped.get()) {
                     runOnUiThread {
@@ -293,11 +326,21 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     private fun createVideoRenderer(surface: Surface): VideoDecoderRenderer {
         return object : VideoDecoderRenderer() {
             override fun setup(format: Int, width: Int, height: Int, redrawRate: Int): Int {
-                val mime = when {
-                    (format and MoonBridge.VIDEO_FORMAT_MASK_H265) != 0 -> MediaFormat.MIMETYPE_VIDEO_HEVC
-                    (format and MoonBridge.VIDEO_FORMAT_MASK_AV1) != 0 -> MediaFormat.MIMETYPE_VIDEO_AV1
-                    else -> MediaFormat.MIMETYPE_VIDEO_AVC
+                val (mime, codecLabel) = when {
+                    (format and MoonBridge.VIDEO_FORMAT_H265_MAIN10) != 0 -> MediaFormat.MIMETYPE_VIDEO_HEVC to "HEVC 10-bit"
+                    (format and MoonBridge.VIDEO_FORMAT_MASK_H265) != 0 -> MediaFormat.MIMETYPE_VIDEO_HEVC to "HEVC"
+                    (format and MoonBridge.VIDEO_FORMAT_AV1_MAIN10) != 0 -> MediaFormat.MIMETYPE_VIDEO_AV1 to "AV1 10-bit"
+                    (format and MoonBridge.VIDEO_FORMAT_MASK_AV1) != 0 -> MediaFormat.MIMETYPE_VIDEO_AV1 to "AV1"
+                    else -> MediaFormat.MIMETYPE_VIDEO_AVC to "H.264"
                 }
+                StreamDiagnostics.recordVideoConfig(
+                    width = width,
+                    height = height,
+                    targetFps = redrawRate,
+                    bitrateKbps = StreamDiagnostics.videoBitrateKbps,
+                    codec = codecLabel,
+                    hdr = (format and (MoonBridge.VIDEO_FORMAT_H265_MAIN10 or MoonBridge.VIDEO_FORMAT_AV1_MAIN10)) != 0,
+                )
                 return try {
                     videoSink = MediaCodecVideoSink(mime, width, height, surface).also { it.start() }
                     0
@@ -331,7 +374,12 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 } else {
                     decodeUnitData.copyOf(decodeUnitLength)
                 }
+                val t0 = android.os.SystemClock.elapsedRealtimeNanos()
                 videoSink?.submitAccessUnit(slice, receiveTimeUs, isKey, isCodecConfig)
+                if (!isCodecConfig) {
+                    val elapsedMs = (android.os.SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
+                    StreamDiagnostics.recordVideoFrame(elapsedMs)
+                }
                 return MoonBridge.DR_OK
             }
 
@@ -341,7 +389,9 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
 
             override fun getCapabilities(): Int = 0
-            override fun setHdrMode(enabled: Boolean, hdrMetadata: ByteArray?) {}
+            override fun setHdrMode(enabled: Boolean, hdrMetadata: ByteArray?) {
+                StreamDiagnostics.hdrActive = enabled
+            }
         }
     }
 
@@ -407,7 +457,9 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
             ): Int = MoonBridge.DR_OK
             override fun cleanup() {}
             override fun getCapabilities(): Int = 0
-            override fun setHdrMode(enabled: Boolean, hdrMetadata: ByteArray?) {}
+            override fun setHdrMode(enabled: Boolean, hdrMetadata: ByteArray?) {
+                StreamDiagnostics.hdrActive = enabled
+            }
         }
     }
 
@@ -488,7 +540,9 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
             override fun rumble(controllerNumber: Short, lowFreqMotor: Short, highFreqMotor: Short) {}
             override fun rumbleTriggers(controllerNumber: Short, leftTrigger: Short, rightTrigger: Short) {}
-            override fun setHdrMode(enabled: Boolean, hdrMetadata: ByteArray?) {}
+            override fun setHdrMode(enabled: Boolean, hdrMetadata: ByteArray?) {
+                StreamDiagnostics.hdrActive = enabled
+            }
             override fun setMotionEventState(controllerNumber: Short, motionType: Byte, reportRateHz: Short) {}
             override fun setControllerLED(controllerNumber: Short, r: Byte, g: Byte, b: Byte) {}
         }

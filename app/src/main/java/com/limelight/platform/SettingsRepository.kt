@@ -18,6 +18,8 @@ class SettingsRepository(context: Context) {
         val bitrateKbps: Int,
         val videoCodec: String,
         val playAudioOnHost: Boolean,
+        val enableHdr: Boolean = false,
+        val enablePerfOverlay: Boolean = false,
     )
 
     fun readStreamConfig(): StreamConfig {
@@ -29,6 +31,8 @@ class SettingsRepository(context: Context) {
         val bitrateKbps = prefs.getInt("seekbar_bitrate_kbps", 20_000)
         val videoCodec = prefs.getString("video_format", "auto") ?: "auto"
         val playAudioOnHost = prefs.getBoolean("checkbox_host_audio", false)
+        val enableHdr = prefs.getBoolean("checkbox_enable_hdr", false)
+        val enablePerfOverlay = prefs.getBoolean("checkbox_enable_perf_overlay", false)
         return StreamConfig(
             width = width,
             height = height,
@@ -36,6 +40,8 @@ class SettingsRepository(context: Context) {
             bitrateKbps = bitrateKbps,
             videoCodec = videoCodec,
             playAudioOnHost = playAudioOnHost,
+            enableHdr = enableHdr,
+            enablePerfOverlay = enablePerfOverlay,
         )
     }
 
@@ -47,6 +53,8 @@ class SettingsRepository(context: Context) {
             .putInt("seekbar_bitrate_kbps", config.bitrateKbps)
             .putString("video_format", config.videoCodec)
             .putBoolean("checkbox_host_audio", config.playAudioOnHost)
+            .putBoolean("checkbox_enable_hdr", config.enableHdr)
+            .putBoolean("checkbox_enable_perf_overlay", config.enablePerfOverlay)
             .apply()
     }
 }

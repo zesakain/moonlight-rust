@@ -569,11 +569,26 @@ fun SettingsScreen(
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
-                            selected = true,
+                            selected = false,
                             onClick = {
+                                resolution = "1920x1080"
+                                fps = "60"
+                                bitrateKbps = 20000
+                                videoFormat = "auto"
+                                enableHdr = false
+                                perfOverlay = false
+                                prefs.edit()
+                                    .putString("list_resolution", "1920x1080")
+                                    .putString("list_fps", "60")
+                                    .putBoolean("checkbox_unlock_fps", false)
+                                    .putInt("seekbar_bitrate_kbps", 20000)
+                                    .putString("video_format", "auto")
+                                    .putBoolean("checkbox_enable_hdr", false)
+                                    .putBoolean("checkbox_enable_perf_overlay", false)
+                                    .commit()
                                 refreshSummary()
                             },
-                            label = { Text("Refresh Config") },
+                            label = { Text("Reset Defaults") },
                         )
                         FilterChip(
                             selected = false,
