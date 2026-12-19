@@ -86,6 +86,26 @@ object RustBridge {
     external fun nativeCancelAppMtls(identityDir: String, host: String, httpsPort: Int): Int
     external fun nativeUnpairHostMtls(identityDir: String, host: String, httpPort: Int): Int
 
+    // Genuine Controller-Only Mode (ChaCha20-Poly1305 encrypted UDP, zero video/audio)
+    external fun nativeControllerOnlyConnect(host: String, port: Int, secret: String): Long
+    external fun nativeControllerOnlyDisconnect(handle: Long)
+    external fun nativeControllerOnlyHeartbeat(handle: Long): Int
+    external fun nativeControllerOnlyReleaseAll(handle: Long): Int
+    external fun nativeControllerOnlySendKey(handle: Long, vk: Int, down: Boolean, modifiers: Int): Int
+    external fun nativeControllerOnlySendMouseMove(handle: Long, dx: Short, dy: Short): Int
+    external fun nativeControllerOnlySendMouseButton(handle: Long, button: Byte, down: Boolean): Int
+    external fun nativeControllerOnlySendScroll(handle: Long, dx: Short, dy: Short): Int
+    external fun nativeControllerOnlySendGamepad(
+        handle: Long,
+        buttons: Int,
+        leftTrigger: Byte,
+        rightTrigger: Byte,
+        leftStickX: Short,
+        leftStickY: Short,
+        rightStickX: Short,
+        rightStickY: Short,
+    ): Int
+
     fun parseDispatchPackets(json: String): List<DispatchPacket> {
         if (json.isBlank() || json == "[]") return emptyList()
         val array = JSONArray(json)

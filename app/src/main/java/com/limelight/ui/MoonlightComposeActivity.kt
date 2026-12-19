@@ -53,6 +53,11 @@ class MoonlightComposeActivity : ComponentActivity() {
     private val pairingDialogText = mutableStateOf<String?>(null)
     private val networkTestDialogText = mutableStateOf<String?>(null)
 
+    private val showControllerOnlyDialog = mutableStateOf(false)
+    private val coHostInput = mutableStateOf("")
+    private val coPortInput = mutableStateOf(ControllerOnlyActivity.DEFAULT_PORT.toString())
+    private val coSecretInput = mutableStateOf("")
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -162,6 +167,72 @@ class MoonlightComposeActivity : ComponentActivity() {
                     confirmButton = {
                         TextButton(onClick = { networkTestDialogText.value = null }) {
                             Text("Close")
+                        }
+                    },
+                )
+            }
+
+            if (showControllerOnlyDialog.value) {
+                AlertDialog(
+                    onDismissRequest = { showControllerOnlyDialog.value = false },
+                    title = { Text("Controller-Only Mode (No Video/Audio)") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Connects via encrypted UDP to moonlight-controller-host on your PC (zero video/audio).",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            OutlinedTextField(
+                                value = coHostInput.value,
+                                onValueChange = { coHostInput.value = it },
+                                label = { Text("Host IP") },
+                                placeholder = { Text("192.168.100.27 or 100.x.x.x") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = coPortInput.value,
+                                onValueChange = { coPortInput.value = it.filter(Char::isDigit) },
+                                label = { Text("UDP Port") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = coSecretInput.value,
+                                onValueChange = { coSecretInput.value = it },
+                                label = { Text("Pairing Secret (min 8 chars)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(
+                            enabled = coHostInput.value.isNotBlank() && coSecretInput.value.length >= 8,
+                            onClick = {
+                                val host = coHostInput.value.trim()
+                                val port = coPortInput.value.toIntOrNull() ?: ControllerOnlyActivity.DEFAULT_PORT
+                                val secret = coSecretInput.value
+                                getSharedPreferences("moonlight_controller_only", MODE_PRIVATE).edit()
+                                    .putString("host", host)
+                                    .putInt("port", port)
+                                    .putString("secret", secret)
+                                    .apply()
+                                showControllerOnlyDialog.value = false
+                                val intent = Intent(this@MoonlightComposeActivity, ControllerOnlyActivity::class.java).apply {
+                                    putExtra(ControllerOnlyActivity.EXTRA_HOST, host)
+                                    putExtra(ControllerOnlyActivity.EXTRA_PORT, port)
+                                    putExtra(ControllerOnlyActivity.EXTRA_SECRET, secret)
+                                }
+                                startActivity(intent)
+                            },
+                        ) {
+                            Text("Connect")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showControllerOnlyDialog.value = false }) {
+                            Text("Cancel")
                         }
                     },
                 )
@@ -342,19 +413,22 @@ class MoonlightComposeActivity : ComponentActivity() {
     }
 
     private fun launchModeOnPairedHost(mode: OperatingMode) {
+        if (mode == OperatingMode.ControllerOnly) {
+            val prefs = getSharedPreferences("moonlight_controller_only", MODE_PRIVATE)
+            val fallbackHost = hostManager.sortedHosts().firstOrNull { it.online }?.address
+                ?: hostManager.sortedHosts().firstOrNull()?.address
+                ?: ""
+            coHostInput.value = prefs.getString("host", null)?.takeIf { it.isNotBlank() } ?: fallbackHost
+            coPortInput.value = prefs.getInt("port", ControllerOnlyActivity.DEFAULT_PORT).toString()
+            coSecretInput.value = prefs.getString("secret", "") ?: ""
+            showControllerOnlyDialog.value = true
+            return
+        }
         val onlinePaired = hostManager.sortedHosts().firstOrNull { it.online && it.paired }
         if (onlinePaired == null) {
             Toast.makeText(
                 this,
                 "Pair an online Sunshine host first (tap + or tap a discovered PC)",
-                Toast.LENGTH_LONG,
-            ).show()
-            return
-        }
-        if (mode == OperatingMode.ControllerOnly) {
-            Toast.makeText(
-                this,
-                "Controller-Only Mode (no video/audio) is not yet available for Sunshine hosts; it requires the companion host service.",
                 Toast.LENGTH_LONG,
             ).show()
             return

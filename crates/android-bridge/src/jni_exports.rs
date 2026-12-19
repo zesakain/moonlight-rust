@@ -712,3 +712,198 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeUnpairHostMtls(
         Err(_) => -3,
     }
 }
+
+// --- Genuine Controller-Only Mode (ChaCha20-Poly1305 encrypted UDP, no video/audio) ---
+
+struct ControllerOnlyHandle {
+    client: std::sync::Mutex<moonlight_transport::ControllerOnlyClient>,
+}
+
+fn mouse_button_from_protocol_id(id: u8) -> moonlight_core::MouseButton {
+    match id {
+        1 => moonlight_core::MouseButton::Left,
+        2 => moonlight_core::MouseButton::Middle,
+        3 => moonlight_core::MouseButton::Right,
+        4 => moonlight_core::MouseButton::X1,
+        _ => moonlight_core::MouseButton::X2,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeControllerOnlyConnect(
+    mut env: JNIEnv,
+    _class: JClass,
+    host: JString,
+    port: jint,
+    secret: JString,
+) -> jlong {
+    let (Ok(host_s), Ok(secret_s)) = (env.get_string(&host), env.get_string(&secret)) else {
+        return 0;
+    };
+    let secret_str = secret_s.to_str().unwrap_or_default();
+    if secret_str.len() < 8 {
+        return 0;
+    }
+    let port_u16 = u16::try_from(port).unwrap_or(48099);
+    let target = format!("{}:{}", host_s.to_str().unwrap_or_default(), port_u16);
+    let Ok(mut addrs) = std::net::ToSocketAddrs::to_socket_addrs(&target) else {
+        return 0;
+    };
+    let Some(remote) = addrs.next() else {
+        return 0;
+    };
+    let session_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1)
+        .max(1);
+    let Ok(mut client) =
+        moonlight_transport::ControllerOnlyClient::connect(remote, secret_str, session_id)
+    else {
+        return 0;
+    };
+    let _ = client.send_heartbeat();
+    Box::into_raw(Box::new(ControllerOnlyHandle {
+        client: std::sync::Mutex::new(client),
+    })) as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeControllerOnlyDisconnect(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    if handle != 0 {
+        // SAFETY: `handle` was created via `Box::into_raw` in `nativeControllerOnlyConnect`.
+        let boxed = unsafe { Box::from_raw(handle as *mut ControllerOnlyHandle) };
+        if let Ok(mut client) = boxed.client.lock() {
+            let _ = client.send_release_all();
+        }
+    }
+}
+
+fn with_co_client(
+    handle: jlong,
+    f: impl FnOnce(
+        &mut moonlight_transport::ControllerOnlyClient,
+    ) -> Result<(), moonlight_transport::TransportError>,
+) -> jint {
+    if handle == 0 {
+        return -1;
+    }
+    // SAFETY: Caller guarantees `handle` is valid until `nativeControllerOnlyDisconnect`.
+    let holder = unsafe { &*(handle as *const ControllerOnlyHandle) };
+    match holder.client.lock() {
+        Ok(mut client) => match f(&mut client) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        },
+        Err(_) => -3,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeControllerOnlyHeartbeat(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jint {
+    with_co_client(handle, |c| c.send_heartbeat())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeControllerOnlyReleaseAll(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jint {
+    with_co_client(handle, |c| c.send_release_all())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeControllerOnlySendKey(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    vk: jint,
+    down: jni::sys::jboolean,
+    modifiers: jint,
+) -> jint {
+    with_co_client(handle, |c| {
+        c.send(moonlight_protocol::ControllerOnlyPayload::Key {
+            vk: (vk & 0x7FFF) as u16,
+            down: down != 0,
+            modifiers: moonlight_core::ModifierFlags::from_bits_truncate(modifiers as u8),
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeControllerOnlySendMouseMove(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    dx: jshort,
+    dy: jshort,
+) -> jint {
+    with_co_client(handle, |c| {
+        c.send(moonlight_protocol::ControllerOnlyPayload::MouseMove { dx, dy })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeControllerOnlySendMouseButton(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    button: jbyte,
+    down: jni::sys::jboolean,
+) -> jint {
+    with_co_client(handle, |c| {
+        c.send(moonlight_protocol::ControllerOnlyPayload::MouseButton {
+            button: mouse_button_from_protocol_id(button as u8),
+            down: down != 0,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeControllerOnlySendScroll(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    dx: jshort,
+    dy: jshort,
+) -> jint {
+    with_co_client(handle, |c| {
+        c.send(moonlight_protocol::ControllerOnlyPayload::Scroll { dx, dy })
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeControllerOnlySendGamepad(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    buttons: jint,
+    left_trigger: jbyte,
+    right_trigger: jbyte,
+    left_stick_x: jshort,
+    left_stick_y: jshort,
+    right_stick_x: jshort,
+    right_stick_y: jshort,
+) -> jint {
+    with_co_client(handle, |c| {
+        c.send(moonlight_protocol::ControllerOnlyPayload::Gamepad {
+            buttons: buttons as u32,
+            left_trigger: left_trigger as u8,
+            right_trigger: right_trigger as u8,
+            left_stick_x,
+            left_stick_y,
+            right_stick_x,
+            right_stick_y,
+        })
+    })
+}
