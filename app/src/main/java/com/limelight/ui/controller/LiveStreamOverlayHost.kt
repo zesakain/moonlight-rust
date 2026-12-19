@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import com.limelight.platform.StreamInputSink
+import com.limelight.platform.StreamTouchpadController
 
 /**
  * Mounts either [LiveStreamControllerOverlay] (for GameStreaming & ControllerOnly)
@@ -22,6 +23,7 @@ object LiveStreamOverlayHost {
         rootContainer: FrameLayout,
         operatingMode: String?,
         sinkSupplier: () -> StreamInputSink?,
+        touchpadController: StreamTouchpadController? = null,
         onToggleKeyboard: () -> Unit,
         onDisconnect: () -> Unit,
     ): LiveInputDispatcher {
@@ -29,6 +31,7 @@ object LiveStreamOverlayHost {
             connProvider = sinkSupplier,
             onInvokeKeyboard = onToggleKeyboard,
         )
+        val touchpad = touchpadController ?: StreamTouchpadController(sinkSupplier)
         val isRemoteDesktop = operatingMode == MODE_REMOTE_DESKTOP
         val composeView = ComposeView(activity).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
@@ -36,12 +39,14 @@ object LiveStreamOverlayHost {
                 if (isRemoteDesktop) {
                     LiveRemoteDesktopOverlay(
                         connProvider = sinkSupplier,
+                        touchpadController = touchpad,
                         onToggleKeyboard = onToggleKeyboard,
                         onDisconnect = onDisconnect,
                     )
                 } else {
                     LiveStreamControllerOverlay(
                         dispatcher = dispatcher,
+                        touchpadController = touchpad,
                         onToggleKeyboard = onToggleKeyboard,
                         onDisconnect = onDisconnect,
                     )

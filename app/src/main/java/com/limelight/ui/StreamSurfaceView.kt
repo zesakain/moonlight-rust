@@ -3,27 +3,38 @@ package com.limelight.ui
 import android.content.Context
 import android.text.InputType
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.SurfaceView
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import com.limelight.platform.StreamTouchpadController
 
 /**
- * Video surface that is also a valid IME target. Without [onCreateInputConnection] Android shows
- * the keyboard but delivers nothing to the app (the pre-fix behaviour of the "KB" buttons).
+ * Video surface that is also a valid IME target and trackpad/mouse receiver.
  *
- * Mirrors upstream Moonlight's `StreamView`: TYPE_NULL so IMEs send raw [KeyEvent]s, with
- * `commitText` forwarded as literal text for IMEs (swipe/voice/emoji) that bypass key events.
+ * - Without [onCreateInputConnection] Android shows the keyboard but delivers nothing to the app.
+ * - Without [onTouchEvent] / [onGenericMotionEvent] dragging on the video surface (when the
+ *   virtual controller is OFF or with a physical mouse) produces zero cursor movement.
  */
 class StreamSurfaceView(
     context: Context,
     private val onKeyFromIme: (KeyEvent) -> Boolean,
     private val onTextFromIme: (CharSequence) -> Unit,
+    private val touchpadController: StreamTouchpadController? = null,
 ) : SurfaceView(context) {
 
     init {
         isFocusable = true
         isFocusableInTouchMode = true
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        return touchpadController?.onTouchEvent(event) ?: super.onTouchEvent(event)
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        return touchpadController?.onGenericMotionEvent(event) ?: super.onGenericMotionEvent(event)
     }
 
     override fun onCheckIsTextEditor(): Boolean = true

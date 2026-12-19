@@ -48,6 +48,7 @@ import androidx.compose.ui.platform.LocalContext
 import com.limelight.platform.AudioMuteState
 import com.limelight.platform.InputProtocolConstants
 import com.limelight.platform.StreamInputSink
+import com.limelight.platform.StreamTouchpadController
 import com.limelight.ui.shaders.lunarGlassSurface
 import com.limelight.ui.theme.LocalLunarPalette
 import com.limelight.ui.theme.LunarAppearance
@@ -68,14 +69,17 @@ import kotlin.math.roundToInt
 @Composable
 fun LiveRemoteDesktopOverlay(
     connProvider: () -> StreamInputSink?,
+    touchpadController: StreamTouchpadController? = null,
     onToggleKeyboard: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
     val context = LocalContext.current
+    val touchpad = remember(touchpadController) { touchpadController ?: StreamTouchpadController(connProvider) }
     var controlsVisible by remember { mutableStateOf(true) }
     var menuExpanded by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var sensitivity by remember { mutableFloatStateOf(1.35f) }
+    touchpad.sensitivity = sensitivity
     var audioOnServer by remember {
         mutableStateOf(
             PreferenceManager.getDefaultSharedPreferences(context)
@@ -150,34 +154,68 @@ fun LiveRemoteDesktopOverlay(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(sensitivity) {
-                            detectTapGestures(
-                                onTap = {
-                                    connProvider()?.sendMouseButtonDown(InputProtocolConstants.MOUSE_LEFT)
-                                    connProvider()?.sendMouseButtonUp(InputProtocolConstants.MOUSE_LEFT)
-                                },
-                                onDoubleTap = {
-                                    val c = connProvider() ?: run { dropWarn(); return@detectTapGestures }
-                                    c.sendMouseButtonDown(InputProtocolConstants.MOUSE_LEFT)
-                                    c.sendMouseButtonUp(InputProtocolConstants.MOUSE_LEFT)
-                                    c.sendMouseButtonDown(InputProtocolConstants.MOUSE_LEFT)
-                                    c.sendMouseButtonUp(InputProtocolConstants.MOUSE_LEFT)
-                                },
-                                onLongPress = {
-                                    connProvider()?.sendMouseButtonDown(InputProtocolConstants.MOUSE_RIGHT)
-                                    connProvider()?.sendMouseButtonUp(InputProtocolConstants.MOUSE_RIGHT)
-                                },
-                            )
-                        }
-                        .pointerInput(sensitivity) {
-                            detectDragGestures { change, dragAmount ->
-                                change.consume()
-                                val dx = (dragAmount.x * sensitivity).roundToInt()
-                                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-                                val dy = (dragAmount.y * sensitivity).roundToInt()
-                                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-                                if (dx.toInt() != 0 || dy.toInt() != 0) {
-                                    connProvider()?.sendMouseMove(dx, dy) ?: dropWarn()
+                        .pointerInput(touchpad) {
+                            val pointers = mutableMapOf<androidx.compose.ui.input.pointer.PointerId, androidx.compose.ui.geometry.Offset>()
+                            var primary: androidx.compose.ui.input.pointer.PointerId? = null
+                            var downPos = androidx.compose.ui.geometry.Offset.Zero
+                            var downTime = 0L
+                            var moved = false
+                            var maxPointers = 0
+
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    for (c in ev.changes) {
+                                        if (c.pressed && !c.previousPressed) {
+                                            pointers[c.id] = c.position
+                                            if (primary == null) {
+                                                primary = c.id
+                                                downPos = c.position
+                                                downTime = c.uptimeMillis
+                                                moved = false
+                                                maxPointers = 1
+                                            } else if (pointers.size > maxPointers) {
+                                                maxPointers = pointers.size
+                                            }
+                                            c.consume()
+                                        } else if (c.pressed && c.previousPressed) {
+                                            val prev = pointers[c.id] ?: c.position
+                                            pointers[c.id] = c.position
+                                            if (c.id == primary) {
+                                                val dx = c.position.x - prev.x
+                                                val dy = c.position.y - prev.y
+                                                if (!moved && kotlin.math.hypot(c.position.x - downPos.x, c.position.y - downPos.y) > 14f) {
+                                                    moved = true
+                                                }
+                                                if (moved) {
+                                                    if (pointers.size >= 2) {
+                                                        touchpad.sendScrollDelta(dx, dy)
+                                                    } else {
+                                                        touchpad.sendRelativeMove(dx, dy)
+                                                    }
+                                                }
+                                            }
+                                            c.consume()
+                                        } else if (!c.pressed && c.previousPressed) {
+                                            pointers.remove(c.id)
+                                            if (pointers.isEmpty()) {
+                                                val elapsed = c.uptimeMillis - downTime
+                                                if (!moved && elapsed < 280L) {
+                                                    if (maxPointers >= 2) {
+                                                        touchpad.sendRightClick()
+                                                    } else {
+                                                        touchpad.sendLeftClick()
+                                                    }
+                                                }
+                                                primary = null
+                                                moved = false
+                                                maxPointers = 0
+                                            } else if (c.id == primary) {
+                                                primary = pointers.keys.firstOrNull()
+                                            }
+                                            c.consume()
+                                        }
+                                    }
                                 }
                             }
                         },

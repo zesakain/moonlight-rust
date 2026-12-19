@@ -28,6 +28,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import com.limelight.platform.StreamTouchpadController
 import com.limelight.rust.ComponentKind
 import com.limelight.rust.ComponentShape
 import com.limelight.rust.ControllerMaterialPreset
@@ -64,6 +65,7 @@ fun VirtualControllerCanvas(
     interactive: Boolean = true,
     onTouchEvent: (ControllerTouchEvent) -> Unit = {},
     onViewportChanged: (widthPx: Float, heightPx: Float) -> Unit = { _, _ -> },
+    backgroundTouchpad: StreamTouchpadController? = null,
 ) {
     val palette = LocalLunarPalette.current
     val a11y = LocalLunarAccessibility.current
@@ -87,7 +89,14 @@ fun VirtualControllerCanvas(
     val touchModifier = if (!interactive) {
         Modifier
     } else {
-        Modifier.pointerInput(profile, a11y.leftHandedLayout) {
+        Modifier.pointerInput(profile, a11y.leftHandedLayout, backgroundTouchpad) {
+            val bgPointers = mutableMapOf<PointerId, Offset>()
+            var bgPrimary: PointerId? = null
+            var bgDownPos = Offset.Zero
+            var bgDownTime = 0L
+            var bgMoved = false
+            var bgMaxPointers = 0
+
             awaitPointerEventScope {
                 while (true) {
                     val event = awaitPointerEvent()
@@ -115,6 +124,18 @@ fun VirtualControllerCanvas(
                                 }
                                 latestOnTouch(ControllerTouchEvent.Down(pid, hit.id, normX, normY))
                                 change.consume()
+                            } else if (backgroundTouchpad != null) {
+                                bgPointers[change.id] = change.position
+                                if (bgPrimary == null) {
+                                    bgPrimary = change.id
+                                    bgDownPos = change.position
+                                    bgDownTime = change.uptimeMillis
+                                    bgMoved = false
+                                    bgMaxPointers = 1
+                                } else if (bgPointers.size > bgMaxPointers) {
+                                    bgMaxPointers = bgPointers.size
+                                }
+                                change.consume()
                             }
                         } else if (change.pressed && change.previousPressed) {
                             val compId = activePointers[change.id]
@@ -136,6 +157,24 @@ fun VirtualControllerCanvas(
                                     )
                                 )
                                 change.consume()
+                            } else if (backgroundTouchpad != null && change.id in bgPointers) {
+                                val prev = bgPointers[change.id] ?: change.position
+                                bgPointers[change.id] = change.position
+                                if (change.id == bgPrimary) {
+                                    val dx = change.position.x - prev.x
+                                    val dy = change.position.y - prev.y
+                                    if (!bgMoved && hypot(change.position.x - bgDownPos.x, change.position.y - bgDownPos.y) > 14f) {
+                                        bgMoved = true
+                                    }
+                                    if (bgMoved) {
+                                        if (bgPointers.size >= 2) {
+                                            backgroundTouchpad.sendScrollDelta(dx, dy)
+                                        } else {
+                                            backgroundTouchpad.sendRelativeMove(dx, dy)
+                                        }
+                                    }
+                                }
+                                change.consume()
                             }
                         } else if (!change.pressed && change.previousPressed) {
                             val compId = activePointers.remove(change.id)
@@ -143,6 +182,23 @@ fun VirtualControllerCanvas(
                             if (compId != null) {
                                 stickOffsets.remove(compId)
                                 latestOnTouch(ControllerTouchEvent.Up(pid, compId, normX, normY))
+                                change.consume()
+                            } else if (backgroundTouchpad != null && bgPointers.remove(change.id) != null) {
+                                if (bgPointers.isEmpty()) {
+                                    val elapsed = change.uptimeMillis - bgDownTime
+                                    if (!bgMoved && elapsed < 280L) {
+                                        if (bgMaxPointers >= 2) {
+                                            backgroundTouchpad.sendRightClick()
+                                        } else {
+                                            backgroundTouchpad.sendLeftClick()
+                                        }
+                                    }
+                                    bgPrimary = null
+                                    bgMoved = false
+                                    bgMaxPointers = 0
+                                } else if (change.id == bgPrimary) {
+                                    bgPrimary = bgPointers.keys.firstOrNull()
+                                }
                                 change.consume()
                             }
                         }

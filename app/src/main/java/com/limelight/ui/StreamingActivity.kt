@@ -25,6 +25,7 @@ import com.limelight.platform.AudioTrackSink
 import com.limelight.platform.KeyEventTranslator
 import com.limelight.platform.StreamDiagnostics
 import com.limelight.platform.StreamDiagnostics.Counter
+import com.limelight.platform.StreamTouchpadController
 import com.limelight.platform.InputProtocolConstants
 import com.limelight.platform.MediaCodecVideoSink
 import com.limelight.platform.NativeMoonBridgeInputSink
@@ -87,6 +88,9 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
             return
         }
 
+        val sinkSupplier = { if (connected) NativeMoonBridgeInputSink else null }
+        val touchpadController = StreamTouchpadController(sinkSupplier)
+
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(android.graphics.Color.BLACK)
         }
@@ -94,6 +98,7 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
             context = this,
             onKeyFromIme = { ev -> dispatchKeyEvent(ev) },
             onTextFromIme = { text -> sendCommittedText(text) },
+            touchpadController = touchpadController,
         ).apply {
             holder.addCallback(this@StreamingActivity)
         }
@@ -110,7 +115,8 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
             activity = this,
             rootContainer = rootContainer,
             operatingMode = operatingMode,
-            sinkSupplier = { if (connected) NativeMoonBridgeInputSink else null },
+            sinkSupplier = sinkSupplier,
+            touchpadController = touchpadController,
             onToggleKeyboard = { toggleSoftwareKeyboard() },
             onDisconnect = {
                 stopStream()

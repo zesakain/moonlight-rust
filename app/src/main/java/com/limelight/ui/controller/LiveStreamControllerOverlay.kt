@@ -3,6 +3,7 @@ package com.limelight.ui.controller
 import android.content.Context
 import android.preference.PreferenceManager
 import com.limelight.platform.AudioMuteState
+import com.limelight.platform.StreamTouchpadController
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -134,6 +135,7 @@ private fun clearCustomProfile(context: Context, profileId: String) {
 @Composable
 fun LiveStreamControllerOverlay(
     dispatcher: LiveInputDispatcher,
+    touchpadController: StreamTouchpadController? = null,
     onToggleKeyboard: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
@@ -228,6 +230,7 @@ fun LiveStreamControllerOverlay(
                         }
                     },
                     onViewportChanged = { w, h -> dispatcher.setViewport(w, h) },
+                    backgroundTouchpad = if (editMode) null else touchpadController,
                     onTouchEvent = { ev ->
                         if (!editMode) {
                             dispatcher.handleTouch(profile, ev, leftHanded)
