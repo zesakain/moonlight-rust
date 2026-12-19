@@ -116,7 +116,8 @@ impl VirtualControllerRuntime {
 
         match comp.component_type {
             ComponentType::AnalogJoystick | ComponentType::KeyboardJoystick => {
-                let (ax, ay) = compute_stick_axes(&comp, x, y);
+                let (ax, ay) =
+                    compute_stick_axes(&comp, x, y, self.viewport_width, self.viewport_height);
                 self.engine.apply_binding(
                     &source,
                     &comp.binding,
@@ -165,7 +166,8 @@ impl VirtualControllerRuntime {
 
         match comp.component_type {
             ComponentType::AnalogJoystick | ComponentType::KeyboardJoystick => {
-                let (ax, ay) = compute_stick_axes(&comp, x, y);
+                let (ax, ay) =
+                    compute_stick_axes(&comp, x, y, self.viewport_width, self.viewport_height);
                 self.engine.apply_binding(
                     &source,
                     &comp.binding,
@@ -260,13 +262,26 @@ impl VirtualControllerRuntime {
     }
 }
 
-fn compute_stick_axes(comp: &ControllerComponent, x: f32, y: f32) -> (f32, f32) {
-    let rx = (comp.width * 0.5).max(0.001);
-    let ry = (comp.height * 0.5).max(0.001);
-    let nx = ((x - comp.x) / rx).clamp(-1.0, 1.0);
+/// Stick deflection in [-1, 1] per axis, computed in *pixel* space so it matches the circular
+/// stick drawn by the Android canvas (diameter = min(width_px, height_px)). The vector is clamped
+/// to the unit circle (not per axis), so diagonals never exceed full deflection.
+fn compute_stick_axes(
+    comp: &ControllerComponent,
+    x: f32,
+    y: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> (f32, f32) {
+    let radius_px = ((comp.width * viewport_w).min(comp.height * viewport_h) * 0.5).max(1.0);
+    let dx = (x - comp.x) * viewport_w / radius_px;
     // Screen Y grows downward; Gamepad/WASD +Y is UP.
-    let ny = (-((y - comp.y) / ry)).clamp(-1.0, 1.0);
-    (nx, ny)
+    let dy = -((y - comp.y) * viewport_h / radius_px);
+    let mag = (dx * dx + dy * dy).sqrt();
+    if mag > 1.0 {
+        (dx / mag, dy / mag)
+    } else {
+        (dx, dy)
+    }
 }
 
 fn compute_slider_value(comp: &ControllerComponent, y: f32) -> f32 {

@@ -351,6 +351,14 @@ class MoonlightComposeActivity : ComponentActivity() {
             ).show()
             return
         }
+        if (mode == OperatingMode.ControllerOnly) {
+            Toast.makeText(
+                this,
+                "Controller-Only Mode (no video/audio) is not yet available for Sunshine hosts; it requires the companion host service.",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
         val modeExtra = when (mode) {
             OperatingMode.GameStreaming -> LiveStreamOverlayHost.MODE_GAME_STREAMING
             OperatingMode.RemoteDesktop -> LiveStreamOverlayHost.MODE_REMOTE_DESKTOP

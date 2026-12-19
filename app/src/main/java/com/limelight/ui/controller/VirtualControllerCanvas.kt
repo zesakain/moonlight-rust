@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -62,6 +63,7 @@ fun VirtualControllerCanvas(
     selectedComponentId: String? = null,
     interactive: Boolean = true,
     onTouchEvent: (ControllerTouchEvent) -> Unit = {},
+    onViewportChanged: (widthPx: Float, heightPx: Float) -> Unit = { _, _ -> },
 ) {
     val palette = LocalLunarPalette.current
     val a11y = LocalLunarAccessibility.current
@@ -153,6 +155,7 @@ fun VirtualControllerCanvas(
     Canvas(
         modifier = modifier
             .fillMaxSize()
+            .onSizeChanged { onViewportChanged(it.width.toFloat(), it.height.toFloat()) }
             .semantics {
                 contentDescription = "Virtual controller ${profile.name} with ${profile.components.size} controls"
             }

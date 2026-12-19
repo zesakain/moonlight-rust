@@ -7,7 +7,6 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.Surface
 import android.view.SurfaceHolder
-import android.view.SurfaceView
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
@@ -23,6 +22,9 @@ import com.limelight.nvstream.av.video.VideoDecoderRenderer
 import com.limelight.nvstream.jni.MoonBridge
 import com.limelight.platform.AudioMuteState
 import com.limelight.platform.AudioTrackSink
+import com.limelight.platform.KeyEventTranslator
+import com.limelight.platform.StreamDiagnostics
+import com.limelight.platform.StreamDiagnostics.Counter
 import com.limelight.platform.InputProtocolConstants
 import com.limelight.platform.MediaCodecVideoSink
 import com.limelight.platform.NativeMoonBridgeInputSink
@@ -47,7 +49,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var rootContainer: FrameLayout
-    private lateinit var surfaceView: SurfaceView
+    private lateinit var surfaceView: StreamSurfaceView
     private var inputDispatcher: LiveInputDispatcher? = null
 
     private var videoSink: MediaCodecVideoSink? = null
@@ -88,7 +90,11 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(android.graphics.Color.BLACK)
         }
-        surfaceView = SurfaceView(this).apply {
+        surfaceView = StreamSurfaceView(
+            context = this,
+            onKeyFromIme = { ev -> dispatchKeyEvent(ev) },
+            onTextFromIme = { text -> sendCommittedText(text) },
+        ).apply {
             holder.addCallback(this@StreamingActivity)
         }
         rootContainer.addView(
@@ -139,14 +145,23 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (connected && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
-            val vk = mapAndroidKeyToWindowsVk(event.keyCode)
+            val vk = KeyEventTranslator.toWindowsVk(event.keyCode)
             if (vk != 0) {
                 val action = if (event.action == KeyEvent.ACTION_DOWN) {
                     InputProtocolConstants.KEY_DOWN
                 } else {
                     InputProtocolConstants.KEY_UP
                 }
-                NativeMoonBridgeInputSink.sendKeyboardInput((0x8000 or vk).toShort(), action, 0, 0)
+                NativeMoonBridgeInputSink.sendKeyboardInput(
+                    (0x8000 or vk).toShort(),
+                    action,
+                    KeyEventTranslator.modifierByte(event.metaState),
+                    0,
+                )
+                return true
+            }
+            if (event.action == KeyEvent.ACTION_DOWN && event.unicodeChar != 0) {
+                NativeMoonBridgeInputSink.sendUtf8Text(event.unicodeChar.toChar().toString())
                 return true
             }
         }
@@ -154,8 +169,11 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     private fun startStreamAsync(surface: Surface) {
+        StreamDiagnostics.reset()
+        StreamDiagnostics.transition("STARTING", "$appName @ $hostAddress mode=$operatingMode")
         val settings = SettingsRepository(this).readStreamConfig()
         AudioMuteState.clientAudioMuted = settings.playAudioOnHost
+        Log.i(TAG, "Audio routing: playAudioOnHost=${settings.playAudioOnHost} (clientAudioMuted=${AudioMuteState.clientAudioMuted})")
 
         Thread {
             try {
@@ -314,10 +332,17 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 samplesPerFrame: Int,
             ): Int {
                 return try {
-                    audioSink = AudioTrackSink(sampleRate, audioConfiguration.channelCount).also { it.start() }
+                    StreamDiagnostics.inc(Counter.AUDIO_SETUP_CALLS)
+                    audioSink = AudioTrackSink(
+                        sampleRateHz = sampleRate,
+                        channelCount = audioConfiguration.channelCount,
+                        samplesPerFrame = samplesPerFrame,
+                        context = applicationContext,
+                    ).also { it.start() }
                     0
                 } catch (e: Exception) {
-                    Log.e(TAG, "AudioTrackSink setup failed", e)
+                    StreamDiagnostics.inc(Counter.AUDIO_SETUP_FAILURES)
+                    Log.e(TAG, "AudioTrackSink setup failed (rate=$sampleRate ch=${audioConfiguration.channelCount} spf=$samplesPerFrame)", e)
                     -1
                 }
             }
@@ -343,14 +368,15 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     private fun createConnectionListener(): NvConnectionListener {
         return object : NvConnectionListener {
             override fun stageStarting(stage: String) {
-                Log.i(TAG, "Stage starting: $stage")
+                StreamDiagnostics.transition("STAGE_START", stage)
             }
 
             override fun stageComplete(stage: String) {
-                Log.i(TAG, "Stage complete: $stage")
+                StreamDiagnostics.transition("STAGE_DONE", stage)
             }
 
             override fun stageFailed(stage: String, portFlags: Int, errorCode: Int) {
+                StreamDiagnostics.transition("STAGE_FAIL", "$stage err=$errorCode")
                 Log.e(TAG, "Stage failed: $stage (err=$errorCode)")
                 runOnUiThread {
                     Toast.makeText(this@StreamingActivity, "Failed at $stage (code $errorCode)", Toast.LENGTH_LONG).show()
@@ -359,6 +385,7 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
 
             override fun connectionStarted() {
                 connected = true
+                StreamDiagnostics.transition("CONNECTED", "mode=$operatingMode")
                 if (operatingMode != LiveStreamOverlayHost.MODE_REMOTE_DESKTOP) {
                     MoonBridge.sendControllerArrivalEvent(
                         0.toByte(),
@@ -373,6 +400,8 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
 
             override fun connectionTerminated(errorCode: Int) {
                 connected = false
+                StreamDiagnostics.transition("TERMINATED", "err=$errorCode")
+                StreamDiagnostics.dumpToLogcat("terminated")
                 runOnUiThread {
                     if (!isFinishing) {
                         Toast.makeText(this@StreamingActivity, "Stream ended (code $errorCode)", Toast.LENGTH_SHORT).show()
@@ -399,6 +428,8 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     private fun stopStream() {
         if (!streamStopped.compareAndSet(false, true)) return
         connected = false
+        StreamDiagnostics.transition("STOPPING")
+        StreamDiagnostics.dumpToLogcat("stopStream")
         inputDispatcher?.releaseAll()
         inputDispatcher?.destroy()
         Thread {
@@ -414,35 +445,42 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         }.start()
     }
 
+    private fun sendCommittedText(text: CharSequence) {
+        if (!connected) {
+            StreamDiagnostics.inc(Counter.SINK_UNAVAILABLE_DROPS)
+            return
+        }
+        val s = text.toString()
+        if (s.all { it.code < 128 }) {
+            for (ch in s) {
+                val pair = KeyEventTranslator.shiftedBaseKey(ch)
+                if (pair == null) {
+                    NativeMoonBridgeInputSink.sendUtf8Text(ch.toString())
+                    continue
+                }
+                val (vk, shift) = pair
+                val mod = if (shift) InputProtocolConstants.MODIFIER_SHIFT else 0.toByte()
+                NativeMoonBridgeInputSink.sendKeyboardInput((0x8000 or vk).toShort(), InputProtocolConstants.KEY_DOWN, mod, 0)
+                NativeMoonBridgeInputSink.sendKeyboardInput((0x8000 or vk).toShort(), InputProtocolConstants.KEY_UP, mod, 0)
+            }
+        } else {
+            NativeMoonBridgeInputSink.sendUtf8Text(s)
+        }
+    }
+
     private fun toggleSoftwareKeyboard() {
         val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
-        imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
+        surfaceView.requestFocus()
+        if (!imm.showSoftInput(surfaceView, InputMethodManager.SHOW_IMPLICIT)) {
+            @Suppress("DEPRECATION")
+            imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0)
+        }
     }
 
     private fun applyImmersiveFullscreen() {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
-    }
-
-    private fun mapAndroidKeyToWindowsVk(keyCode: Int): Int {
-        return when (keyCode) {
-            in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 0x41 + (keyCode - KeyEvent.KEYCODE_A)
-            in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> 0x30 + (keyCode - KeyEvent.KEYCODE_0)
-            KeyEvent.KEYCODE_ENTER -> 0x0D
-            KeyEvent.KEYCODE_DEL -> 0x08
-            KeyEvent.KEYCODE_SPACE -> 0x20
-            KeyEvent.KEYCODE_ESCAPE -> 0x1B
-            KeyEvent.KEYCODE_TAB -> 0x09
-            KeyEvent.KEYCODE_SHIFT_LEFT -> 0xA0
-            KeyEvent.KEYCODE_CTRL_LEFT -> 0xA2
-            KeyEvent.KEYCODE_ALT_LEFT -> 0xA4
-            KeyEvent.KEYCODE_DPAD_UP -> 0x26
-            KeyEvent.KEYCODE_DPAD_DOWN -> 0x28
-            KeyEvent.KEYCODE_DPAD_LEFT -> 0x25
-            KeyEvent.KEYCODE_DPAD_RIGHT -> 0x27
-            else -> 0
-        }
     }
 
     companion object {

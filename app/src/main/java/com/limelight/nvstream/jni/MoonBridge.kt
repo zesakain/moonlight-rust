@@ -442,6 +442,10 @@ object MoonBridge {
         validityDays: Int,
     ): ClientKeyPair?
 
+    /** Native counters: input calls/accepted/rejected, audio decoded/failed/PCM callbacks/last frame bytes. */
+    @JvmStatic
+    external fun getNativeDiagnostics(): LongArray
+
     @JvmStatic
     external fun init()
 }

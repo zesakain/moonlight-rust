@@ -53,6 +53,7 @@ import com.limelight.rust.BuiltinProfiles
 import com.limelight.rust.ComponentKind
 import com.limelight.rust.ComponentShape
 import com.limelight.rust.ControllerMaterialPreset
+import com.limelight.rust.ControllerProfileJson
 import com.limelight.rust.ControllerProfileSpec
 import com.limelight.rust.VirtualComponentSpec
 import com.limelight.ui.shaders.lunarGlassSurface
@@ -68,28 +69,20 @@ private const val PREFS_NAME = "moonlight_rust_controller_layouts"
 
 private fun saveCustomProfile(context: Context, profile: ControllerProfileSpec) {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    val arr = JSONArray()
-    for (c in profile.components) {
-        arr.put(
-            JSONObject().apply {
-                put("id", c.id)
-                put("kind", c.kind.name)
-                put("label", c.label)
-                put("x", c.x.toDouble())
-                put("y", c.y.toDouble())
-                put("width", c.width.toDouble())
-                put("height", c.height.toDouble())
-                put("shape", c.shape.name)
-                put("bindingSummary", c.bindingSummary)
-                put("isToggle", c.isToggle)
-            }
-        )
-    }
-    prefs.edit().putString("layout_${profile.id}", arr.toString()).apply()
+    prefs.edit()
+        .putString("layout_v2_${profile.id}", ControllerProfileJson.toRustJson(profile))
+        .putString("active_profile_id", profile.id)
+        .apply()
 }
 
 private fun loadCustomProfile(context: Context, base: ControllerProfileSpec): ControllerProfileSpec {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    // Prefer schema v2 (explicit Rust bindings); fall back to legacy layout arrays if present.
+    prefs.getString("layout_v2_${base.id}", null)?.let { v2 ->
+        runCatching { ControllerProfileJson.fromJson(v2) }
+            .onSuccess { if (it.components.isNotEmpty()) return it }
+            .onFailure { android.util.Log.w("MoonlightRust", "Failed to load profile v2 ${base.id}: ${it.message}") }
+    }
     val raw = prefs.getString("layout_${base.id}", null) ?: return base
     return try {
         val arr = JSONArray(raw)
@@ -112,18 +105,26 @@ private fun loadCustomProfile(context: Context, base: ControllerProfileSpec): Co
             )
         }
         if (comps.isNotEmpty()) base.copy(components = comps) else base
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        android.util.Log.w("MoonlightRust", "Failed to load legacy layout ${base.id}: ${e.message}")
         base
     }
+}
+
+private fun loadActiveProfile(context: Context): ControllerProfileSpec {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val id = prefs.getString("active_profile_id", null)
+    val base = BuiltinProfiles.allPresets().find { it.id == id } ?: BuiltinProfiles.xboxStandard()
+    return loadCustomProfile(context, base)
 }
 
 private fun clearCustomProfile(context: Context, profileId: String) {
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .edit()
         .remove("layout_$profileId")
+        .remove("layout_v2_$profileId")
         .apply()
 }
-
 /**
  * In-stream overlay mounted inside `Game.java` on top of `streamView`.
  *
@@ -144,7 +145,7 @@ fun LiveStreamControllerOverlay(
     var editMode by remember { mutableStateOf(false) }
 
     var profile by remember {
-        mutableStateOf(loadCustomProfile(context, BuiltinProfiles.xboxStandard()))
+        mutableStateOf(loadActiveProfile(context))
     }
     var material by remember { mutableStateOf(ControllerMaterialPreset.FrostedGlass) }
     var opacity by remember { mutableFloatStateOf(0.78f) }
@@ -226,6 +227,7 @@ fun LiveStreamControllerOverlay(
                             }
                         }
                     },
+                    onViewportChanged = { w, h -> dispatcher.setViewport(w, h) },
                     onTouchEvent = { ev ->
                         if (!editMode) {
                             dispatcher.handleTouch(profile, ev, leftHanded)
@@ -458,6 +460,7 @@ fun LiveStreamControllerOverlay(
                                 onClick = {
                                     dispatcher.releaseAll()
                                     profile = loadCustomProfile(context, preset)
+                                    saveCustomProfile(context, profile)
                                     controllerEnabled = true
                                 },
                                 label = { Text(preset.name) },
@@ -517,6 +520,15 @@ fun LiveStreamControllerOverlay(
                         }
                     }
 
+                    val showDiag = remember { mutableStateOf(false) }
+                    FilterChip(selected = showDiag.value, onClick = { showDiag.value = !showDiag.value }, label = { Text("Diagnostics") })
+                    if (showDiag.value) {
+                        Text(
+                            com.limelight.platform.StreamDiagnostics.snapshotText(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = palette.textSecondary,
+                        )
+                    }
                     Text("Opacity: ${(opacity * 100).toInt()}%", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
                     Slider(value = opacity, onValueChange = { opacity = it }, valueRange = 0.2f..1.0f)
 

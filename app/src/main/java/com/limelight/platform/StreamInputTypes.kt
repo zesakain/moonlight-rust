@@ -67,39 +67,46 @@ interface StreamInputSink {
         rightStickX: Short,
         rightStickY: Short,
     )
+
+    /** Types literal text on the host (soft keyboard / IME commit). */
+    fun sendUtf8Text(text: String)
 }
 
 /**
  * Direct native JNI sink dispatching immediately to `MoonBridge` without any legacy Java wrapper.
+ * Every call is counted in [StreamDiagnostics]; exceptions are logged, never swallowed silently.
  */
 object NativeMoonBridgeInputSink : StreamInputSink {
-    override fun sendKeyboardInput(keyCode: Short, keyAction: Byte, modifiers: Byte, flags: Byte) {
-        MoonBridge.sendKeyboardInput(keyCode, keyAction, modifiers, flags)
+    private inline fun jni(name: String, block: () -> Unit) {
+        StreamDiagnostics.inc(StreamDiagnostics.Counter.JNI_INPUT_CALLS)
+        try {
+            block()
+        } catch (t: Throwable) {
+            StreamDiagnostics.inc(StreamDiagnostics.Counter.JNI_INPUT_ERRORS)
+            StreamDiagnostics.warnRateLimited("jni_$name", "JNI $name failed: ${t.javaClass.simpleName}: ${t.message}")
+        }
     }
 
-    override fun sendMouseMove(deltaX: Short, deltaY: Short) {
-        MoonBridge.sendMouseMove(deltaX, deltaY)
-    }
+    override fun sendKeyboardInput(keyCode: Short, keyAction: Byte, modifiers: Byte, flags: Byte) =
+        jni("sendKeyboardInput") { MoonBridge.sendKeyboardInput(keyCode, keyAction, modifiers, flags) }
 
-    override fun sendMousePosition(x: Short, y: Short, referenceWidth: Short, referenceHeight: Short) {
-        MoonBridge.sendMousePosition(x, y, referenceWidth, referenceHeight)
-    }
+    override fun sendMouseMove(deltaX: Short, deltaY: Short) =
+        jni("sendMouseMove") { MoonBridge.sendMouseMove(deltaX, deltaY) }
 
-    override fun sendMouseButtonDown(mouseButton: Byte) {
-        MoonBridge.sendMouseButton(InputProtocolConstants.MOUSE_PRESS, mouseButton)
-    }
+    override fun sendMousePosition(x: Short, y: Short, referenceWidth: Short, referenceHeight: Short) =
+        jni("sendMousePosition") { MoonBridge.sendMousePosition(x, y, referenceWidth, referenceHeight) }
 
-    override fun sendMouseButtonUp(mouseButton: Byte) {
-        MoonBridge.sendMouseButton(InputProtocolConstants.MOUSE_RELEASE, mouseButton)
-    }
+    override fun sendMouseButtonDown(mouseButton: Byte) =
+        jni("sendMouseButton") { MoonBridge.sendMouseButton(InputProtocolConstants.MOUSE_PRESS, mouseButton) }
 
-    override fun sendMouseHighResScroll(scrollAmount: Short) {
-        MoonBridge.sendMouseHighResScroll(scrollAmount)
-    }
+    override fun sendMouseButtonUp(mouseButton: Byte) =
+        jni("sendMouseButton") { MoonBridge.sendMouseButton(InputProtocolConstants.MOUSE_RELEASE, mouseButton) }
 
-    override fun sendMouseHighResHScroll(scrollAmount: Short) {
-        MoonBridge.sendMouseHighResHScroll(scrollAmount)
-    }
+    override fun sendMouseHighResScroll(scrollAmount: Short) =
+        jni("sendMouseHighResScroll") { MoonBridge.sendMouseHighResScroll(scrollAmount) }
+
+    override fun sendMouseHighResHScroll(scrollAmount: Short) =
+        jni("sendMouseHighResHScroll") { MoonBridge.sendMouseHighResHScroll(scrollAmount) }
 
     override fun sendControllerInput(
         controllerNumber: Short,
@@ -111,7 +118,7 @@ object NativeMoonBridgeInputSink : StreamInputSink {
         leftStickY: Short,
         rightStickX: Short,
         rightStickY: Short,
-    ) {
+    ) = jni("sendMultiControllerInput") {
         MoonBridge.sendMultiControllerInput(
             controllerNumber,
             activeGamepadMask,
@@ -124,4 +131,6 @@ object NativeMoonBridgeInputSink : StreamInputSink {
             rightStickY,
         )
     }
+
+    override fun sendUtf8Text(text: String) = jni("sendUtf8Text") { MoonBridge.sendUtf8Text(text) }
 }

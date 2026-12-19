@@ -148,6 +148,23 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeReleaseAll(
     to_jstring(&env, &events_to_json_string(&events, ref_w, ref_h))
 }
 
+/// Updates the real canvas size (pixels) so stick/touchpad math matches what is drawn.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeSetViewport(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    width: jfloat,
+    height: jfloat,
+) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees handle is valid and used from the UI/input thread.
+    let rt = unsafe { &mut *(handle as *mut VirtualControllerRuntime) };
+    rt.set_viewport(width, height);
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_rust_RustBridge_nativePresetProfileJson(
     mut env: JNIEnv,
