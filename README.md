@@ -13,17 +13,22 @@ It preserves full interoperability with [Sunshine](https://github.com/LizardByte
 
 ## Core Operating Modes
 
-- **Game Streaming Mode** — Hardware-decoded video (`MediaCodec` with low-latency hints, burst frame-drop catchup, and instant `DR_NEED_IDR` recovery) and low-latency PCM audio (`AudioTrack` with audio focus, blocking partial-write handling, and 60 ms jitter cushion).
-  - Unstable-network optimizations: `STREAM_CFG_AUTO` (auto LAN/WAN/Tailscale detection), `1024`-byte MTU packets, HEVC/AV1 Reference Frame Invalidation + Intra-Refresh, bitrate down to **1 Mbps** (`1–150 Mbps`), and live `⚠POOR` network warnings.
-  - Live **Performance Overlay HUD** (`Resolution · Live/Target FPS · Codec/HDR · Bitrate · RTT ± jitter · Decode ms · Queue · IDR`).
+- **Game Streaming Mode** — Hardware-decoded video (`MediaCodec` with low-latency hints, `KEY_OPERATING_RATE = Short.MAX_VALUE` on high-bitrate LAN, burst frame-drop catchup, `flushForKeyframe()`, and cooldown-guarded `DR_NEED_IDR` recovery) and low-latency PCM audio (`AudioTrack` with audio focus, blocking partial-write handling, and degraded-only stale audio catchup).
+  - **Official FPS Profiles:** `24` (cinema), `30`, `60`, `90`, and `120 FPS` passed unclamped through Settings, RTSP/mTLS launch, and HUD profiler.
+  - **Strictly Isolated Network & Bitrate Profiles (Rust `latency.rs` + `recovery.rs`):**
+    - **High-Bandwidth LAN (`>30 Mbps`):** `1392`-byte LAN UDP packets, max decoder clock, fast 1-pass output drain, `1.0s` IDR cooldown, zero throttling on stable LAN.
+    - **`1080p <10 Mbps` & `1080p / 720p <5 Mbps` (Unstable WAN):** Exact-resolution isolated optimizations (`3–4` frame tight queue budget, `3.0–3.5s` IDR storm cooldown, `768B` WAN packets at `<5 Mbps`, latest-frame-wins deep output drain, HW **AV1 > HEVC > H.264** priority, session-scoped burst-cut bitrate) — never modifying `360p`, `480p`, `1440p`, `4K`, or `Native` presets.
+    - **Ultra-Low-Bandwidth Survival Mode (`<200 Kbps` at `720p`):** Optional emergency toggle (or in-session collapse below 500 kbps on 720p) unlocking an `80–150 kbps` floor, `5–15 FPS` client render pacing, `512B` packets, `6.0s` IDR cooldown, paused client audio, and HW AV1/HEVC priority — strictly session-scoped so fresh sessions always honor user settings.
+    - **Self-Healing Auto-Recovery:** `StreamRecoveryPolicy` state machine (`Healthy` → `RECOVERING` 12s grace window → clean video flush + IDR + audio resync, plus bounded 3-attempt exponential-backoff auto-reconnect `1.5s / 3.0s / 5.0s` on transient drops without hard-closing `StreamingActivity`).
+  - Live **Performance Overlay HUD** (`Resolution · Live/Target FPS · Codec/HDR/SURVIVAL · Target & Cap Bitrate · RTT ± jitter · Submit ms · Queue · IDR · RECOVERING`).
   - **Enable HDR** (HEVC/AV1 10-bit Main10 + Rec.2020 + Full Range).
   - **Pause Touch Cursor** quick toggle so empty-space touches never interfere while gaming with the virtual controller.
   - **Touchscreen Trackpad & Physical Mouse** (1-finger drag move, 1-finger tap left-click, 2-finger tap right-click, 2-finger drag vertical/horizontal scroll, plus USB/Bluetooth mouse support).
   - **Software Keyboard (`KB`)** via IME-capable `StreamSurfaceView` and full `KeyEventTranslator`.
 - **Remote Desktop Mode** — Fullscreen precision relative touchpad, dedicated Left/Middle/Right click buttons, vertical scroll controls, modifier keys (`Ctrl`, `Shift`, `Alt`, `Win`), quick shortcuts (`Esc`, `Alt+Tab`, `Copy`, `Paste`), adjustable pointer sensitivity, and software keyboard invocation.
-- **Controller-Only Mode** — Landscape wireless virtual controller without decoding video or playing audio on the phone:
+- **Controller-Only Mode** — Landscape wireless virtual controller built for long sessions with `ControllerPowerGuard` (`PARTIAL_WAKE_LOCK` + `WIFI_MODE_FULL_LOW_LATENCY`), non-blocking latest-state input coalescing (`CoalescingInputSink` / Rust `ControllerOnlySession`), bounded discrete queues, and automatic UDP socket rebind:
   - **Direct Sunshine No-Decode Mode (Default — zero extra server):** Connects directly to your paired Sunshine host with client-side no-op video/audio renderers (0 `MediaCodec`, 0 `AudioTrack`, minimal `640×360 @ 30fps / 500 kbps` keepalive, audio stays on PC speakers) and full Sunshine built-in ViGEm Xbox 360 virtual controller support.
-  - **Standalone Companion Host (`host/moonlight-controller-host`):** Optional Rust UDP host service using authenticated **ChaCha20-Poly1305** encryption, monotonic replay protection (`ReplayGuard`), automatic timeout input-release, and Win32 `SendInput` injection with zero video or audio packets.
+  - **Standalone Companion Host (`host/moonlight-controller-host`):** Optional Rust UDP host service using authenticated **ChaCha20-Poly1305** encryption, monotonic replay protection (`ReplayGuard`), automatic 1s heartbeats, timeout input-release, and Win32 `SendInput` injection with zero video or audio packets.
 
 ---
 
@@ -53,8 +58,8 @@ moonlight-rust/
 │   ├── virtual-controller/       # Multi-touch runtime, pixel-space circular sticks, component-targeted dispatch
 │   ├── controller-editor-core/   # Undo/redo, grid snap, safe-area clamping, alignment, JSON import/export
 │   ├── protocol/                 # NvHTTP XML parser, RTSP/1.0 codec, GameStream binary wire encoder, ReplayGuard
-│   ├── transport/                # ChaCha20-Poly1305 encrypted UDP channel, ControllerOnlyClient, Rust mDNS/mTLS/WOL
-│   ├── streaming/                # RFC 3550 RTP header parser, VideoDepacketizer, AudioDepacketizer
+│   ├── transport/                # ChaCha20-Poly1305 encrypted UDP channel, coalescing ControllerOnlySession, mDNS/mTLS/WOL
+│   ├── streaming/                # RFC 3550 RTP depacketizers, latency/congestion/survival policies, StreamRecoveryPolicy
 │   ├── session/                  # Operating mode & MediaPipelineConfig lifecycle state machine
 │   └── android-bridge/           # JNI (`jni` 0.21) & C-ABI cdylib (`libmoonlight_android_bridge.so`)
 ├── host/
