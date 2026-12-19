@@ -51,14 +51,144 @@ pub const INPUT_TICK_INTERVAL_BBR_THROTTLED: Duration = Duration::from_millis(22
 /// Clean-path RTT inflation ratio (`current_rtt / RTprop <= 1.3`): keep full normal tick rate.
 pub const BBR_RTT_RATIO_CLEAN: f32 = 1.3;
 
+/// Lower hysteresis margin (`<= 1.2`) required to recover from Paced (`60 Hz`) back to Clean (`120 Hz`).
+pub const BBR_RTT_RATIO_CLEAN_RECOVER: f32 = 1.2;
+
 /// Congested uplink RTT inflation ratio (`current_rtt / RTprop > 1.8`): throttle PPS to ~45 Hz.
 pub const BBR_RTT_RATIO_CONGESTED: f32 = 1.8;
+
+/// Lower hysteresis margin (`<= 1.6`) required to recover from Throttled (`~45 Hz`) back to Paced (`60 Hz`).
+pub const BBR_RTT_RATIO_CONGESTED_RECOVER: f32 = 1.6;
+
+/// Consecutive healthy ratio updates required before stepping input tick rate back up.
+pub const BBR_PACING_RECOVER_TICKS: u32 = 3;
 
 /// Micro-deadzone for analog axes (out of `32_767`, ~0.78%) suppressing touchscreen jitter noise.
 pub const ANALOG_MICRO_DEADZONE: i16 = 256;
 
 /// Tighter micro-deadzone (out of `32_767`, ~1.56%) applied during BBR-style uplink pacing.
 pub const ANALOG_MICRO_DEADZONE_PACED: i16 = 512;
+
+/// Adaptive input pacing tier with asymmetric hysteresis (fast down, smooth up).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum InputPacingTier {
+    /// Clean pipe (`rtt_ratio <= 1.3`, not degraded): `120 Hz` (`8 ms`), deadzone `256`.
+    #[default]
+    Clean,
+    /// Mild inflation (`1.3 < rtt_ratio <= 1.8`): `60 Hz` (`16 ms`), deadzone `512`.
+    Paced,
+    /// Congested uplink (`rtt_ratio > 1.8`): `~45 Hz` (`22 ms`), deadzone `512`.
+    Throttled,
+}
+
+impl InputPacingTier {
+    #[inline]
+    pub const fn tick_interval(self) -> Duration {
+        match self {
+            Self::Clean => INPUT_TICK_INTERVAL_NORMAL,
+            Self::Paced => INPUT_TICK_INTERVAL_BBR_PACED,
+            Self::Throttled => INPUT_TICK_INTERVAL_BBR_THROTTLED,
+        }
+    }
+
+    #[inline]
+    pub const fn tick_hz(self) -> u32 {
+        match self {
+            Self::Clean => 120,
+            Self::Paced => 60,
+            Self::Throttled => 45,
+        }
+    }
+
+    #[inline]
+    pub const fn deadzone(self) -> i16 {
+        match self {
+            Self::Clean => ANALOG_MICRO_DEADZONE,
+            Self::Paced | Self::Throttled => ANALOG_MICRO_DEADZONE_PACED,
+        }
+    }
+}
+
+/// Inspired by Google's BBR congestion control algorithm (Cardwell et al.).
+/// Zero-allocation asymmetric hysteresis controller preventing `120 ↔ 60 ↔ 45 Hz` flapping.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BbrPacingController {
+    tier: InputPacingTier,
+    healthy_streak: u32,
+}
+
+impl BbrPacingController {
+    pub const fn new() -> Self {
+        Self {
+            tier: InputPacingTier::Clean,
+            healthy_streak: 0,
+        }
+    }
+
+    pub const fn tier(&self) -> InputPacingTier {
+        self.tier
+    }
+
+    /// Updates the pacing tier.
+    ///
+    /// - **Fast step-down:** enters `Paced` immediately when `> 1.3`, `Throttled` when `> 1.8`.
+    /// - **Smooth step-up:** requires `BBR_PACING_RECOVER_TICKS` consecutive updates below the
+    ///   hysteresis margin (`<= 1.6` for `Throttled → Paced`, `<= 1.2` for `Paced → Clean`).
+    pub fn update(&mut self, rtt_ratio: f32, degraded: bool) -> InputPacingTier {
+        let ratio = if rtt_ratio.is_finite() {
+            rtt_ratio.max(1.0)
+        } else {
+            1.0
+        };
+
+        // Fast step-down on inflation spikes.
+        if ratio > BBR_RTT_RATIO_CONGESTED {
+            self.tier = InputPacingTier::Throttled;
+            self.healthy_streak = 0;
+            return self.tier;
+        }
+        if (degraded || ratio > BBR_RTT_RATIO_CLEAN) && self.tier == InputPacingTier::Clean {
+            self.tier = InputPacingTier::Paced;
+            self.healthy_streak = 0;
+            return self.tier;
+        }
+
+        // Smooth step-up with asymmetric hysteresis (never jumps 45 Hz -> 120 Hz directly).
+        match self.tier {
+            InputPacingTier::Clean => {
+                self.healthy_streak = 0;
+            }
+            InputPacingTier::Throttled => {
+                if ratio <= BBR_RTT_RATIO_CONGESTED_RECOVER {
+                    self.healthy_streak = self.healthy_streak.saturating_add(1);
+                    if self.healthy_streak >= BBR_PACING_RECOVER_TICKS {
+                        self.tier = InputPacingTier::Paced;
+                        self.healthy_streak = 0;
+                    }
+                } else {
+                    self.healthy_streak = 0;
+                }
+            }
+            InputPacingTier::Paced => {
+                if !degraded && ratio <= BBR_RTT_RATIO_CLEAN_RECOVER {
+                    self.healthy_streak = self.healthy_streak.saturating_add(1);
+                    if self.healthy_streak >= BBR_PACING_RECOVER_TICKS {
+                        self.tier = InputPacingTier::Clean;
+                        self.healthy_streak = 0;
+                    }
+                } else {
+                    self.healthy_streak = 0;
+                }
+            }
+        }
+        self.tier
+    }
+
+    pub fn reset(&mut self) {
+        self.tier = InputPacingTier::Clean;
+        self.healthy_streak = 0;
+    }
+}
 
 /// Inspired by Google's BBR congestion control algorithm (Cardwell et al.).
 /// Selects the adaptive input scheduler tick interval from `rtt_ratio` (`current_rtt / RTprop`).
@@ -329,6 +459,7 @@ struct PendingInputState {
     heartbeat_requested: bool,
     degraded: bool,
     rtt_ratio: f32,
+    pacing: BbrPacingController,
     shutdown: bool,
     stats: SessionStats,
 }
@@ -347,6 +478,7 @@ impl Default for PendingInputState {
             heartbeat_requested: false,
             degraded: false,
             rtt_ratio: 1.0,
+            pacing: BbrPacingController::new(),
             shutdown: false,
             stats: SessionStats {
                 current_rtt_ratio_x100: 100,
@@ -377,8 +509,8 @@ impl PendingInputState {
         match payload {
             ControllerOnlyPayload::Gamepad { .. } => {
                 // Micro-deadzone + delta-only suppression when nothing is pending.
-                // Tightens automatically when BBR rtt_ratio rises above 1.3.
-                let deadzone = bbr_analog_deadzone(self.rtt_ratio, self.degraded);
+                // Tightens automatically when BBR pacing tier is Paced/Throttled.
+                let deadzone = self.pacing.tier().deadzone();
                 if self.latest_gamepad.is_none()
                     && let (Some(prev), Some(next)) = (
                         self.last_sent_gamepad,
@@ -429,41 +561,44 @@ impl PendingInputState {
         self.discrete_queue.clear();
     }
 
-    fn take_batch(&mut self, out: &mut Vec<ControllerOnlyPayload>) {
+    fn take_batch(&mut self, out: &mut Vec<ControllerOnlyPayload>, allow_continuous: bool) {
         out.clear();
         if self.release_all_pending {
             self.release_all_pending = false;
             out.push(ControllerOnlyPayload::ReleaseAll);
             return;
         }
+        // Discrete button/key transitions always go first with zero pacing delay.
         while let Some(ev) = self.discrete_queue.pop_front() {
             out.push(ev);
         }
-        if let Some(gp) = self.latest_gamepad.take() {
-            self.last_sent_gamepad = GamepadSnapshot::from_payload(&gp);
-            out.push(gp);
-        }
-        if self.pending_mouse_dx != 0 || self.pending_mouse_dy != 0 {
-            let dx = self
-                .pending_mouse_dx
-                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            let dy = self
-                .pending_mouse_dy
-                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            self.pending_mouse_dx -= i32::from(dx);
-            self.pending_mouse_dy -= i32::from(dy);
-            out.push(ControllerOnlyPayload::MouseMove { dx, dy });
-        }
-        if self.pending_scroll_dx != 0 || self.pending_scroll_dy != 0 {
-            let dx = self
-                .pending_scroll_dx
-                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            let dy = self
-                .pending_scroll_dy
-                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            self.pending_scroll_dx -= i32::from(dx);
-            self.pending_scroll_dy -= i32::from(dy);
-            out.push(ControllerOnlyPayload::Scroll { dx, dy });
+        if allow_continuous {
+            if let Some(gp) = self.latest_gamepad.take() {
+                self.last_sent_gamepad = GamepadSnapshot::from_payload(&gp);
+                out.push(gp);
+            }
+            if self.pending_mouse_dx != 0 || self.pending_mouse_dy != 0 {
+                let dx =
+                    self.pending_mouse_dx
+                        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                let dy =
+                    self.pending_mouse_dy
+                        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                self.pending_mouse_dx -= i32::from(dx);
+                self.pending_mouse_dy -= i32::from(dy);
+                out.push(ControllerOnlyPayload::MouseMove { dx, dy });
+            }
+            if self.pending_scroll_dx != 0 || self.pending_scroll_dy != 0 {
+                let dx =
+                    self.pending_scroll_dx
+                        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                let dy =
+                    self.pending_scroll_dy
+                        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                self.pending_scroll_dx -= i32::from(dx);
+                self.pending_scroll_dy -= i32::from(dy);
+                out.push(ControllerOnlyPayload::Scroll { dx, dy });
+            }
         }
         if self.heartbeat_requested {
             self.heartbeat_requested = false;
@@ -521,16 +656,16 @@ impl ControllerOnlySession {
         let (lock, _) = &*self.shared;
         if let Ok(mut state) = lock.lock() {
             state.degraded = degraded;
-            let tick = bbr_input_tick_interval(state.rtt_ratio, state.degraded);
-            state.stats.current_tick_hz = (1_000 / tick.as_millis().max(1)) as u32;
+            let ratio = state.rtt_ratio;
+            let tier = state.pacing.update(ratio, degraded);
+            state.stats.current_tick_hz = tier.tick_hz();
         }
     }
 
-    /// Updates the BBR-style `rtt_ratio` (`current_rtt / RTprop`) for adaptive input pacing.
+    /// Updates the BBR-style `rtt_ratio` (`current_rtt / RTprop`) with asymmetric hysteresis.
     ///
-    /// - `<= 1.3`: clean pipe, immediately restores `120 Hz` (`8 ms`) and normal deadzone (`256`).
-    /// - `1.3..=1.8`: mild queue inflation, paces to `60 Hz` (`16 ms`) with deadzone `512`.
-    /// - `> 1.8`: congested uplink, throttles to `~45 Hz` (`22 ms`) with deadzone `512`.
+    /// - Fast step-down: `> 1.3` → `60 Hz` (`16 ms`), `> 1.8` → `~45 Hz` (`22 ms`), deadzone `512`.
+    /// - Smooth step-up: requires 3 consecutive updates `<= 1.6` (`45 → 60 Hz`) and `<= 1.2` (`60 → 120 Hz`).
     pub fn set_rtt_ratio(&self, rtt_ratio: f32) {
         let ratio = if rtt_ratio.is_finite() {
             rtt_ratio.clamp(1.0, 10.0)
@@ -541,8 +676,20 @@ impl ControllerOnlySession {
         if let Ok(mut state) = lock.lock() {
             state.rtt_ratio = ratio;
             state.stats.current_rtt_ratio_x100 = (ratio * 100.0).round() as u32;
-            let tick = bbr_input_tick_interval(state.rtt_ratio, state.degraded);
-            state.stats.current_tick_hz = (1_000 / tick.as_millis().max(1)) as u32;
+            let degraded = state.degraded;
+            let tier = state.pacing.update(ratio, degraded);
+            state.stats.current_tick_hz = tier.tick_hz();
+        }
+    }
+
+    /// Resets pacing hysteresis immediately on endpoint change (e.g., LAN ↔ Tailscale switch).
+    pub fn reset_pacing(&self) {
+        let (lock, _) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.rtt_ratio = 1.0;
+            state.pacing.reset();
+            state.stats.current_rtt_ratio_x100 = 100;
+            state.stats.current_tick_hz = state.pacing.tier().tick_hz();
         }
     }
 
@@ -603,7 +750,7 @@ fn run_worker(
 
     loop {
         let (lock, cvar) = &*shared;
-        let (should_exit, degraded) = {
+        let (should_exit, advanced_continuous) = {
             let Ok(mut state) = lock.lock() else {
                 break;
             };
@@ -614,20 +761,24 @@ fn run_worker(
                 state = g;
             }
             if state.shutdown {
-                (true, state.degraded)
+                (true, false)
             } else {
-                // Enforce BBR-style adaptive tick pacing (120 Hz clean / 60 Hz paced / ~45 Hz throttled).
-                let min_tick = bbr_input_tick_interval(state.rtt_ratio, state.degraded);
-                if !state.release_all_pending && state.discrete_queue.is_empty() {
-                    let elapsed = last_tick.elapsed();
-                    if elapsed < min_tick {
-                        drop(state);
-                        thread::sleep(min_tick - elapsed);
-                        continue;
-                    }
+                // Enforce BBR-style adaptive tick pacing with asymmetric hysteresis.
+                // Discrete button/key transitions and ReleaseAll ALWAYS bypass tick sleep
+                // while continuous analog/mouse/scroll stay coalesced until min_tick elapses.
+                let min_tick = state.pacing.tier().tick_interval();
+                let allow_continuous = last_tick.elapsed() >= min_tick;
+                if !allow_continuous
+                    && !state.release_all_pending
+                    && state.discrete_queue.is_empty()
+                {
+                    let remaining = min_tick - last_tick.elapsed();
+                    drop(state);
+                    thread::sleep(remaining);
+                    continue;
                 }
-                state.take_batch(&mut batch);
-                (false, state.degraded)
+                state.take_batch(&mut batch, allow_continuous);
+                (false, allow_continuous)
             }
         };
 
@@ -636,8 +787,9 @@ fn run_worker(
             break;
         }
 
-        let _ = degraded;
-        last_tick = Instant::now();
+        if advanced_continuous {
+            last_tick = Instant::now();
+        }
 
         if batch.is_empty() && last_tx.elapsed() >= heartbeat_interval {
             batch.push(ControllerOnlyPayload::Heartbeat);
@@ -778,5 +930,72 @@ mod tests {
             INPUT_TICK_INTERVAL_NORMAL
         );
         assert_eq!(bbr_analog_deadzone(1.1, false), ANALOG_MICRO_DEADZONE);
+    }
+
+    #[test]
+    fn bbr_pacing_hysteresis_prevents_flapping_around_1_3_and_1_8() {
+        let mut ctrl = BbrPacingController::new();
+        assert_eq!(ctrl.tier(), InputPacingTier::Clean);
+
+        // Fast step-down into Paced as soon as rtt_ratio crosses 1.3.
+        assert_eq!(ctrl.update(1.35, false), InputPacingTier::Paced);
+        // Oscillating around 1.25..1.35 must NOT flap back to Clean (120 Hz).
+        for ratio in [1.25, 1.32, 1.22, 1.31, 1.28, 1.34] {
+            assert_eq!(ctrl.update(ratio, false), InputPacingTier::Paced);
+        }
+
+        // Fast step-down into Throttled (~45 Hz) when crossing 1.8.
+        assert_eq!(ctrl.update(1.85, false), InputPacingTier::Throttled);
+        // Oscillating around 1.65..1.85 must NOT flap back to Paced.
+        for ratio in [1.75, 1.68, 1.82, 1.70, 1.79] {
+            assert_eq!(ctrl.update(ratio, false), InputPacingTier::Throttled);
+        }
+
+        // 3 consecutive updates <= 1.6 step up smoothly Throttled -> Paced (NOT directly to Clean!).
+        assert_eq!(ctrl.update(1.50, false), InputPacingTier::Throttled); // 1/3
+        assert_eq!(ctrl.update(1.10, false), InputPacingTier::Throttled); // 2/3
+        assert_eq!(ctrl.update(1.10, false), InputPacingTier::Paced); // 3/3 -> Paced first!
+
+        // 3 more consecutive updates <= 1.2 step up smoothly Paced -> Clean (120 Hz).
+        assert_eq!(ctrl.update(1.15, false), InputPacingTier::Paced); // 1/3
+        assert_eq!(ctrl.update(1.12, false), InputPacingTier::Paced); // 2/3
+        assert_eq!(ctrl.update(1.10, false), InputPacingTier::Clean); // 3/3 -> Clean!
+    }
+
+    #[test]
+    fn discrete_button_events_bypass_analog_coalescing_when_throttled() {
+        let mut state = PendingInputState::default();
+        state.pacing.update(2.0, false); // Throttled (~45 Hz)
+        assert_eq!(state.pacing.tier(), InputPacingTier::Throttled);
+
+        // Queue both a continuous analog update and a discrete key press.
+        state.enqueue(ControllerOnlyPayload::Gamepad {
+            buttons: 0,
+            left_trigger: 0,
+            right_trigger: 0,
+            left_stick_x: 12_000,
+            left_stick_y: -8_000,
+            right_stick_x: 0,
+            right_stick_y: 0,
+        });
+        state.enqueue(ControllerOnlyPayload::Key {
+            vk: 0x41,
+            down: true,
+            modifiers: moonlight_core::ModifierFlags::empty(),
+        });
+
+        // When min_tick has NOT elapsed (allow_continuous = false):
+        // ONLY the discrete button event is emitted; analog stays coalesced.
+        let mut batch = Vec::new();
+        state.take_batch(&mut batch, false);
+        assert_eq!(batch.len(), 1);
+        assert!(matches!(batch[0], ControllerOnlyPayload::Key { .. }));
+        assert!(state.latest_gamepad.is_some());
+
+        // When min_tick elapses (allow_continuous = true), coalesced analog emits cleanly.
+        state.take_batch(&mut batch, true);
+        assert_eq!(batch.len(), 1);
+        assert!(matches!(batch[0], ControllerOnlyPayload::Gamepad { .. }));
+        assert!(state.latest_gamepad.is_none());
     }
 }

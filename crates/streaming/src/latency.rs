@@ -508,12 +508,23 @@ const RTPROP_WINDOW_SLOTS: usize = 16;
 /// Queuing inflation ratio (`current_rtt / RTprop`) at or below which the path is clean.
 pub const BBR_RTT_RATIO_CLEAN: f32 = 1.3;
 
+/// Lower hysteresis margin required before clearing `RECOVERING` / stepping back to clean.
+pub const BBR_RTT_RATIO_CLEAN_RECOVER: f32 = 1.2;
+
 /// Queuing inflation ratio above which the path is suspected of bufferbloat.
 pub const BBR_RTT_RATIO_ELEVATED: f32 = 1.6;
 
 /// Consecutive elevated windows accompanied by real loss or video queue backlog
 /// required before confirming `RECOVERING` (prevents input-induced false positives).
 pub const BBR_CONFIRM_WINDOWS: u32 = 2;
+
+/// Consecutive healthy windows (`rtt_ratio <= 1.2`, zero loss/backlog) required
+/// before clearing `RECOVERING` (asymmetric recovery hysteresis).
+pub const BBR_RECOVERY_HEALTHY_WINDOWS: u32 = 3;
+
+/// Minimum delivered throughput (kbps) considered active load for `BtlBw` updates
+/// so idle/static frames never overwrite or depress the estimated bottleneck rate.
+pub const BTLBW_MIN_ACTIVE_KBPS: u32 = 250;
 
 /// Client-side BBR-inspired `RTprop` + `BtlBw` estimator.
 ///
@@ -532,6 +543,7 @@ pub struct BbrEstimator {
     bw_len: usize,
     btlbw_kbps: u32,
     confirmed_bad_windows: u32,
+    healthy_recovery_windows: u32,
     recovering_confirmed: bool,
 }
 
@@ -554,8 +566,16 @@ impl BbrEstimator {
             bw_len: 0,
             btlbw_kbps: 0,
             confirmed_bad_windows: 0,
+            healthy_recovery_windows: 0,
             recovering_confirmed: false,
         }
+    }
+
+    /// Resets `RTprop`, `BtlBw`, and recovery confirmation state immediately on
+    /// endpoint change (e.g., LAN ↔ Tailscale switch or reconnect) so stale
+    /// baseline RTT never skews `rtt_ratio`.
+    pub fn on_endpoint_changed(&mut self) {
+        *self = Self::new();
     }
 
     /// Feeds one observation window into the estimator.
@@ -582,8 +602,9 @@ impl BbrEstimator {
             self.recompute_rtprop(now_ms);
         }
 
-        // Only fold delivered throughput into BtlBw when queue is not building up.
-        if !has_backlog && let Some(bw) = received_kbps.filter(|&b| b > 0) {
+        // Only fold delivered throughput into BtlBw during active load with no backlog.
+        // Prevents idle/static frames (very low kbps) from polluting the max-BW window.
+        if !has_backlog && let Some(bw) = received_kbps.filter(|&b| self.is_active_bw_sample(b)) {
             self.bw_samples[self.bw_head] = bw;
             self.bw_head = (self.bw_head + 1) % BTLBW_WINDOW_SAMPLES;
             if self.bw_len < BTLBW_WINDOW_SAMPLES {
@@ -603,23 +624,45 @@ impl BbrEstimator {
         let corroborated = has_loss || has_backlog;
 
         if inflated && corroborated {
+            self.healthy_recovery_windows = 0;
             self.confirmed_bad_windows = self.confirmed_bad_windows.saturating_add(1).min(10);
             if self.confirmed_bad_windows >= BBR_CONFIRM_WINDOWS {
                 self.recovering_confirmed = true;
             }
-        } else if ratio <= BBR_RTT_RATIO_CLEAN && !corroborated {
+        } else if ratio <= BBR_RTT_RATIO_CLEAN_RECOVER && !corroborated {
             self.confirmed_bad_windows = 0;
-            self.recovering_confirmed = false;
+            if self.recovering_confirmed {
+                self.healthy_recovery_windows =
+                    self.healthy_recovery_windows.saturating_add(1).min(10);
+                if self.healthy_recovery_windows >= BBR_RECOVERY_HEALTHY_WINDOWS {
+                    self.recovering_confirmed = false;
+                    self.healthy_recovery_windows = 0;
+                }
+            } else {
+                self.healthy_recovery_windows = 0;
+            }
         } else {
             // Transient RTT spike without loss/backlog (or loss with clean RTT):
-            // do not escalate to RECOVERING; gently decay confirmation counter.
-            self.confirmed_bad_windows = self.confirmed_bad_windows.saturating_sub(1);
-            if self.confirmed_bad_windows == 0 {
-                self.recovering_confirmed = false;
+            // do not escalate to RECOVERING; reset recovery streak and gently decay bad counter.
+            self.healthy_recovery_windows = 0;
+            if !self.recovering_confirmed {
+                self.confirmed_bad_windows = self.confirmed_bad_windows.saturating_sub(1);
             }
         }
 
         self.recovering_confirmed
+    }
+
+    #[inline]
+    fn is_active_bw_sample(&self, bw_kbps: u32) -> bool {
+        if bw_kbps < BTLBW_MIN_ACTIVE_KBPS {
+            return false;
+        }
+        // Ignore static/idle trickle below 25% of an established active estimate.
+        if self.btlbw_kbps > 0 && bw_kbps < self.btlbw_kbps / 4 {
+            return false;
+        }
+        true
     }
 
     fn push_rtt_sample(&mut self, now_ms: u64, rtt_ms: u32) {
@@ -679,6 +722,10 @@ impl BbrEstimator {
 
     pub fn confirmed_bad_windows(&self) -> u32 {
         self.confirmed_bad_windows
+    }
+
+    pub fn healthy_recovery_windows(&self) -> u32 {
+        self.healthy_recovery_windows
     }
 }
 
@@ -1178,10 +1225,61 @@ mod tests {
         // Throughput during backlog must NOT inflate BtlBw.
         assert_eq!(bbr.btlbw_kbps(), 10_000);
 
-        // Recovery: RTT returns close to RTprop with zero loss/backlog -> clears flag.
-        assert!(!bbr.observe(3_000, Some(28), Some(9_500), false, false));
+        // Recovery requires asymmetric hysteresis: 3 consecutive healthy windows <= 1.2.
+        assert!(bbr.observe(3_000, Some(28), Some(9_500), false, false)); // 1/3
+        assert!(bbr.observe(4_000, Some(27), Some(9_800), false, false)); // 2/3
+        assert!(!bbr.observe(5_000, Some(26), Some(9_900), false, false)); // 3/3 -> cleared
         assert!(!bbr.is_recovering_confirmed());
         assert!(bbr.is_clean());
+    }
+
+    #[test]
+    fn bbr_endpoint_change_resets_rtprop_and_btlbw_cleanly() {
+        let mut bbr = BbrEstimator::new();
+
+        // Simulate Tailscale baseline: RTprop = 65 ms, BtlBw = 4_000 kbps.
+        bbr.observe(0, Some(65), Some(4_000), false, false);
+        assert_eq!(bbr.rtprop_ms(), 65);
+        assert_eq!(bbr.btlbw_kbps(), 4_000);
+
+        // Confirm RECOVERING on Tailscale congestion.
+        assert!(!bbr.observe(1_000, Some(130), Some(2_000), true, false));
+        assert!(bbr.observe(2_000, Some(140), Some(1_800), false, true));
+        assert!(bbr.is_recovering_confirmed());
+
+        // Switch endpoint to LAN: baseline must reset immediately without stale Tailscale RTT.
+        bbr.on_endpoint_changed();
+        assert_eq!(bbr.rtprop_ms(), 0);
+        assert_eq!(bbr.btlbw_kbps(), 0);
+        assert!(!bbr.is_recovering_confirmed());
+        assert_eq!(bbr.confirmed_bad_windows(), 0);
+        assert!(bbr.is_clean());
+
+        // First LAN observation establishes a fresh 4 ms baseline cleanly.
+        assert!(!bbr.observe(3_000, Some(4), Some(45_000), false, false));
+        assert_eq!(bbr.rtprop_ms(), 4);
+        assert_eq!(bbr.btlbw_kbps(), 45_000);
+    }
+
+    #[test]
+    fn bbr_idle_static_frames_do_not_depress_btlbw_before_burst() {
+        let mut bbr = BbrEstimator::new();
+
+        // Active stream establishes BtlBw = 12_000 kbps.
+        bbr.observe(0, Some(20), Some(12_000), false, false);
+        assert_eq!(bbr.btlbw_kbps(), 12_000);
+
+        // Feed far more idle/static frames than BTLBW_WINDOW_SAMPLES (10).
+        for i in 1..=20u64 {
+            bbr.observe(i * 1_000, Some(20), Some(120), false, false);
+            bbr.observe(i * 1_000 + 500, Some(20), Some(1_500), false, false);
+        }
+        // BtlBw must NOT be overwritten/depressed by idle or low-activity frames.
+        assert_eq!(bbr.btlbw_kbps(), 12_000);
+
+        // Real burst above previous max updates BtlBw upward cleanly.
+        bbr.observe(25_000, Some(20), Some(18_000), false, false);
+        assert_eq!(bbr.btlbw_kbps(), 18_000);
     }
 
     #[test]
