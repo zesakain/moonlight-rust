@@ -1,5 +1,6 @@
 package com.limelight.ui
 
+import android.annotation.SuppressLint
 import android.content.pm.ActivityInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
@@ -196,6 +197,7 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         stopStream()
     }
 
+    @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (connected && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
             val vk = KeyEventTranslator.toWindowsVk(event.keyCode)

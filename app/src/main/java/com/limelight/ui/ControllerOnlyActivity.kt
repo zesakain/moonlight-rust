@@ -1,5 +1,6 @@
 package com.limelight.ui
 
+import android.annotation.SuppressLint
 import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.os.Bundle
@@ -126,6 +127,7 @@ class ControllerOnlyActivity : ComponentActivity() {
         cleanupSession()
     }
 
+    @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val activeSink = sink?.takeIf { it.isConnected }
         if (activeSink != null && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {

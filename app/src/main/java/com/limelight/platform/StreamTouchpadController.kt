@@ -1,5 +1,6 @@
 package com.limelight.platform
 
+import android.os.Build
 import android.view.InputDevice
 import android.view.MotionEvent
 import com.limelight.platform.StreamDiagnostics.Counter
@@ -152,7 +153,12 @@ class StreamTouchpadController(
             }
             MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
                 val down = event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS
-                val btn = when (event.actionButton) {
+                val actionBtn = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    event.actionButton
+                } else {
+                    event.buttonState
+                }
+                val btn = when (actionBtn) {
                     MotionEvent.BUTTON_PRIMARY -> InputProtocolConstants.MOUSE_LEFT
                     MotionEvent.BUTTON_SECONDARY -> InputProtocolConstants.MOUSE_RIGHT
                     MotionEvent.BUTTON_TERTIARY -> InputProtocolConstants.MOUSE_MIDDLE

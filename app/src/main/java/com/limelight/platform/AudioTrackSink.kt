@@ -54,26 +54,34 @@ class AudioTrackSink(
         // Roughly 12 frames (60 ms at 5 ms/frame) of jitter headroom for unstable Wi-Fi/Tailscale.
         val bufferBytes = maxOf(minBuf * 2, frameBytes * 12)
 
-        val builder = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_GAME)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                    .build(),
+        val attributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_GAME)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+            .build()
+        val format = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(sampleRateHz)
+            .setChannelMask(mask)
+            .build()
+        val audioTrack = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val builder = AudioTrack.Builder()
+                .setAudioAttributes(attributes)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            }
+            builder.build()
+        } else {
+            AudioTrack(
+                attributes,
+                format,
+                bufferBytes,
+                AudioTrack.MODE_STREAM,
+                AudioManager.AUDIO_SESSION_ID_GENERATE,
             )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRateHz)
-                    .setChannelMask(mask)
-                    .build(),
-            )
-            .setBufferSizeInBytes(bufferBytes)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-        if (Build.VERSION.SDK_INT >= 26) {
-            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
         }
-        val audioTrack = builder.build()
         check(audioTrack.state == AudioTrack.STATE_INITIALIZED) {
             "AudioTrack failed to initialize (state=${audioTrack.state})"
         }
@@ -84,8 +92,13 @@ class AudioTrackSink(
             stopped = false
             track = audioTrack
         }
+        val actualBufferBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            audioTrack.bufferSizeInFrames * channelCount * 2
+        } else {
+            bufferBytes
+        }
         StreamDiagnostics.audioTrackInfo =
-            "rate=${sampleRateHz}Hz ch=$channelCount bufferBytes=${audioTrack.bufferSizeInFrames * channelCount * 2} " +
+            "rate=${sampleRateHz}Hz ch=$channelCount bufferBytes=$actualBufferBytes " +
                 "minBuf=$minBuf frameSamples=$samplesPerFrame playState=${audioTrack.playState}"
         Log.i(TAG, "AudioTrack started: ${StreamDiagnostics.audioTrackInfo}")
     }
@@ -159,13 +172,16 @@ class AudioTrackSink(
         }
     }
 
-    fun underruns(): Int = synchronized(lock) { track?.underrunCount ?: 0 }
+    fun underruns(): Int = synchronized(lock) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) track?.underrunCount ?: 0 else 0
+    }
 
     fun stop() {
         stopped = true
         synchronized(lock) {
             track?.run {
-                Log.i(TAG, "AudioTrack stopping: underruns=$underrunCount")
+                val underrunTotal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) underrunCount else 0
+                Log.i(TAG, "AudioTrack stopping: underruns=$underrunTotal")
                 try {
                     stop()
                 } catch (e: IllegalStateException) {
