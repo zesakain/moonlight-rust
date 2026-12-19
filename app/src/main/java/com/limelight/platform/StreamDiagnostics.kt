@@ -75,6 +75,9 @@ object StreamDiagnostics {
     @Volatile var inputKbps: Int = 0
     @Volatile var inputPeakKbps: Int = 0
     @Volatile var inputPps: Int = 0
+    // BBR-inspired client-side baseline RTT & queuing inflation telemetry.
+    @Volatile var rtPropMs: Int = 0
+    @Volatile var rttRatio: Float = 1.0f
 
     @Volatile private var lastRenderedAtMs = 0L
     private var frameWindowStartMs = 0L
@@ -106,6 +109,11 @@ object StreamDiagnostics {
         inputKbps = kbps.coerceAtLeast(0)
         inputPps = pps.coerceAtLeast(0)
         if (inputKbps > inputPeakKbps) inputPeakKbps = inputKbps
+    }
+
+    fun recordBbrEstimate(rtProp: Int, ratio: Float) {
+        rtPropMs = rtProp.coerceAtLeast(0)
+        rttRatio = if (ratio.isFinite()) ratio.coerceAtLeast(1.0f) else 1.0f
     }
 
     fun recordRenderedFrame() {
@@ -170,8 +178,9 @@ object StreamDiagnostics {
             " · Next: $nextFmt"
         } else ""
         val inputPart = "In: ${inputKbps}k (${inputPps}pps)"
+        val bbrPart = if (rtPropMs > 0) " (min ${rtPropMs}ms ×${"%.2f".format(rttRatio)})" else ""
         return "$resPart · $fpsPart · $videoCodecName$hdrTag$survTag$netTag$recTag\n" +
-            "Vid: $rateText$capText · $inputPart · RTT: $rttText · Sub: ${"%.1f".format(lastSubmitMs)}ms · Q: $pending · IDR: $idrRequests$next"
+            "Vid: $rateText$capText · $inputPart · RTT: $rttText$bbrPart · Sub: ${"%.1f".format(lastSubmitMs)}ms · Q: $pending · IDR: $idrRequests$next"
     }
 
     fun inc(counter: Counter, by: Long = 1L) {
@@ -202,6 +211,8 @@ object StreamDiagnostics {
         inputKbps = 0
         inputPeakKbps = 0
         inputPps = 0
+        rtPropMs = 0
+        rttRatio = 1.0f
         lastRenderedAtMs = 0L
         frameWindowStartMs = 0L
         frameWindowCount = 0
