@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Gamepad
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.FilterChip
@@ -142,6 +143,12 @@ fun LiveStreamControllerOverlay(
     val context = LocalContext.current
 
     var controllerEnabled by remember { mutableStateOf(true) }
+    var cursorPaused by remember {
+        mutableStateOf(
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean("pause_touch_cursor", false)
+        )
+    }
     var menuExpanded by remember { mutableStateOf(false) }
     var showSettingsPanel by remember { mutableStateOf(false) }
     var editMode by remember { mutableStateOf(false) }
@@ -230,7 +237,7 @@ fun LiveStreamControllerOverlay(
                         }
                     },
                     onViewportChanged = { w, h -> dispatcher.setViewport(w, h) },
-                    backgroundTouchpad = if (editMode) null else touchpadController,
+                    backgroundTouchpad = if (editMode || cursorPaused) null else touchpadController,
                     onTouchEvent = { ev ->
                         if (!editMode) {
                             dispatcher.handleTouch(profile, ev, leftHanded)
@@ -292,6 +299,19 @@ fun LiveStreamControllerOverlay(
                                 Icon(Icons.Rounded.Gamepad, contentDescription = null, modifier = Modifier.size(16.dp))
                             },
                             label = { Text(if (controllerEnabled) "ON" else "OFF") },
+                        )
+                        FilterChip(
+                            selected = !cursorPaused,
+                            onClick = {
+                                cursorPaused = !cursorPaused
+                                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                    .edit().putBoolean("pause_touch_cursor", cursorPaused).apply()
+                                menuExpanded = false
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Mouse, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text(if (cursorPaused) "Cursor ⏸" else "Cursor") },
                         )
                         FilterChip(
                             selected = false,
@@ -559,6 +579,21 @@ fun LiveStreamControllerOverlay(
                                     .edit().putBoolean("checkbox_host_audio", true).apply()
                             },
                             label = { Text("Server (PC)") },
+                        )
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Pause Touch Cursor", style = MaterialTheme.typography.bodyMedium, color = palette.textPrimary, modifier = Modifier.weight(1f))
+                        Switch(
+                            checked = cursorPaused,
+                            onCheckedChange = { paused ->
+                                cursorPaused = paused
+                                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                    .edit().putBoolean("pause_touch_cursor", paused).apply()
+                            },
                         )
                     }
 
