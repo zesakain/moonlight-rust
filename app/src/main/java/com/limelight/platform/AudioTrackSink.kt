@@ -1,69 +1,166 @@
 package com.limelight.platform
 
+import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
+import android.os.Build
+import android.util.Log
+import com.limelight.platform.StreamDiagnostics.Counter
 
 /**
- * Thin Kotlin low-latency PCM audio output sink (`AudioTrack`) with instant client mute toggle.
+ * Low-latency PCM audio output (`AudioTrack`) fed by the native Opus decoder in `callbacks.c`.
  *
- * Phase 5 replacement for legacy Java `AndroidAudioRenderer.java`.
+ * Audio path actually used by a live session:
+ * host capture → RTP/UDP (moonlight-common-c `AudioStream.c`) → decrypt (AES-GCM/CBC) → FEC queue
+ * → `opus_multistream_decode` (`callbacks.c`) → `MoonBridge.bridgeArPlaySample` → [writePcm].
+ *
+ * Writes are blocking with partial-write handling (like upstream Moonlight): a short write is
+ * retried until the whole 5 ms frame is accepted, so no PCM is silently discarded. Every stage
+ * increments a [StreamDiagnostics] counter.
  */
 class AudioTrackSink(
     private val sampleRateHz: Int = 48_000,
     private val channelCount: Int = 2,
+    private val samplesPerFrame: Int = 240,
+    context: Context? = null,
 ) {
     @Volatile
     var muted: Boolean = false
 
     private var track: AudioTrack? = null
+    private val audioManager = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private var focusRequest: AudioFocusRequest? = null
+
+    private fun channelMask(): Int = when (channelCount) {
+        1 -> AudioFormat.CHANNEL_OUT_MONO
+        2 -> AudioFormat.CHANNEL_OUT_STEREO
+        4 -> AudioFormat.CHANNEL_OUT_QUAD
+        6 -> AudioFormat.CHANNEL_OUT_5POINT1
+        8 -> AudioFormat.CHANNEL_OUT_7POINT1_SURROUND
+        else -> throw IllegalArgumentException("Unsupported channel count $channelCount")
+    }
 
     fun start() {
-        val channelMask = if (channelCount == 1) {
-            AudioFormat.CHANNEL_OUT_MONO
-        } else {
-            AudioFormat.CHANNEL_OUT_STEREO
-        }
-        val minBuf = AudioTrack.getMinBufferSize(
-            sampleRateHz,
-            channelMask,
-            AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(1920)
+        val mask = channelMask()
+        val minBuf = AudioTrack.getMinBufferSize(sampleRateHz, mask, AudioFormat.ENCODING_PCM_16BIT)
+        require(minBuf > 0) { "AudioTrack.getMinBufferSize failed ($minBuf) rate=$sampleRateHz ch=$channelCount" }
+        val frameBytes = samplesPerFrame * channelCount * 2
+        // Roughly 8 frames (40 ms at 5 ms/frame) of headroom, never below 2x the hardware minimum.
+        val bufferBytes = maxOf(minBuf * 2, frameBytes * 8)
 
-        val audioTrack = AudioTrack.Builder()
+        val builder = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_GAME)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build(),
             )
             .setAudioFormat(
                 AudioFormat.Builder()
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setSampleRate(sampleRateHz)
-                    .setChannelMask(channelMask)
-                    .build()
+                    .setChannelMask(mask)
+                    .build(),
             )
-            .setBufferSizeInBytes(minBuf)
+            .setBufferSizeInBytes(bufferBytes)
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+        if (Build.VERSION.SDK_INT >= 26) {
+            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        }
+        val audioTrack = builder.build()
+        check(audioTrack.state == AudioTrack.STATE_INITIALIZED) {
+            "AudioTrack failed to initialize (state=${audioTrack.state})"
+        }
+
+        requestAudioFocus()
         audioTrack.play()
         track = audioTrack
+        StreamDiagnostics.audioTrackInfo =
+            "rate=${sampleRateHz}Hz ch=$channelCount bufferBytes=${audioTrack.bufferSizeInFrames * channelCount * 2} " +
+                "minBuf=$minBuf frameSamples=$samplesPerFrame playState=${audioTrack.playState}"
+        Log.i(TAG, "AudioTrack started: ${StreamDiagnostics.audioTrackInfo}")
     }
 
-    fun writePcm(samples: ShortArray) {
-        if (muted || AudioMuteState.clientAudioMuted) return
-        track?.write(samples, 0, samples.size, AudioTrack.WRITE_NON_BLOCKING)
+    private fun requestAudioFocus() {
+        val am = audioManager ?: return
+        if (Build.VERSION.SDK_INT < 26) return
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build(),
+            )
+            .setOnAudioFocusChangeListener { change ->
+                // Streaming must keep playing through transient loss (notifications); just record it.
+                Log.i(TAG, "audio focus change=$change")
+            }
+            .build()
+        val result = am.requestAudioFocus(req)
+        focusRequest = req
+        Log.i(TAG, "audio focus request result=$result")
     }
+
+    /** Called on the native audio thread with one decoded interleaved 16-bit PCM frame. */
+    fun writePcm(samples: ShortArray) {
+        StreamDiagnostics.inc(Counter.AUDIO_PCM_CALLBACKS)
+        if (muted || AudioMuteState.clientAudioMuted) {
+            StreamDiagnostics.inc(Counter.AUDIO_MUTED_DROPS)
+            return
+        }
+        val t = track ?: run {
+            StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DISCARDED, samples.size.toLong())
+            return
+        }
+        StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DELIVERED, samples.size.toLong())
+        var offset = 0
+        var stalls = 0
+        while (offset < samples.size) {
+            val written = t.write(samples, offset, samples.size - offset, AudioTrack.WRITE_BLOCKING)
+            StreamDiagnostics.inc(Counter.AUDIO_TRACK_WRITES)
+            if (written < 0) {
+                StreamDiagnostics.inc(Counter.AUDIO_WRITE_ERRORS)
+                StreamDiagnostics.warnRateLimited("audio_write", "AudioTrack.write error code=$written")
+                StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DISCARDED, (samples.size - offset).toLong())
+                return
+            }
+            if (written == 0) {
+                if (++stalls > 4) {
+                    StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DISCARDED, (samples.size - offset).toLong())
+                    StreamDiagnostics.warnRateLimited("audio_stall", "AudioTrack accepted 0 samples repeatedly; dropping frame")
+                    return
+                }
+                continue
+            }
+            if (written < samples.size - offset) StreamDiagnostics.inc(Counter.AUDIO_PARTIAL_WRITES)
+            StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_WRITTEN, written.toLong())
+            offset += written
+        }
+    }
+
+    fun underruns(): Int = track?.underrunCount ?: 0
 
     fun stop() {
         track?.run {
+            Log.i(TAG, "AudioTrack stopping: underruns=$underrunCount")
             try {
                 stop()
-            } catch (_: Exception) {
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "AudioTrack.stop failed", e)
             }
             release()
         }
         track = null
+        if (Build.VERSION.SDK_INT >= 26) {
+            focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+        }
+        focusRequest = null
+    }
+
+    private companion object {
+        const val TAG = "MoonlightAudio"
     }
 }
