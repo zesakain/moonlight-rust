@@ -727,6 +727,30 @@ impl BbrEstimator {
     pub fn healthy_recovery_windows(&self) -> u32 {
         self.healthy_recovery_windows
     }
+
+    /// Aggressive early stabilization hint: returns `true` on the first sign of
+    /// RTT inflation (`rtt_ratio > 1.3`), packet loss, or video queue backlog so
+    /// input pacing can step down *before* the queue fills up.
+    /// Does NOT trigger false `RECOVERING` (see [`Self::is_recovering_confirmed`]).
+    #[inline]
+    pub fn should_stabilize_early(&self, has_loss: bool, has_backlog: bool) -> bool {
+        has_loss || has_backlog || self.rtt_ratio() > BBR_RTT_RATIO_CLEAN
+    }
+
+    /// Returns the `rtt_ratio` to feed into `ControllerOnlySession::set_rtt_ratio()`.
+    /// Steps up aggressively when loss or backlog is present so uplink bursts
+    /// are trimmed immediately before bufferbloat peaks.
+    #[inline]
+    pub fn recommended_input_rtt_ratio(&self, has_loss: bool, has_backlog: bool) -> f32 {
+        let base = self.rtt_ratio();
+        if has_backlog {
+            base.max(1.85)
+        } else if has_loss {
+            base.max(1.35)
+        } else {
+            base
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1295,5 +1319,24 @@ mod tests {
         // Beyond 10s window (11_000 ms), old 15 ms sample expires and RTprop updates to 30 ms.
         bbr.observe(11_000, Some(35), Some(5_000), false, false);
         assert_eq!(bbr.rtprop_ms(), 30);
+    }
+
+    #[test]
+    fn bbr_aggressive_bufferbloat_signals_early_stabilization_without_flapping() {
+        let mut bbr = BbrEstimator::new();
+        assert!(!bbr.observe(0, Some(20), Some(10_000), false, false));
+        assert!(!bbr.should_stabilize_early(false, false));
+        assert_eq!(bbr.recommended_input_rtt_ratio(false, false), 1.0);
+
+        // Single early loss event with clean RTT still advises gentle pacing trim (1.35)
+        // WITHOUT triggering false RECOVERING.
+        assert!(!bbr.observe(1_000, Some(22), Some(9_000), true, false));
+        assert!(bbr.should_stabilize_early(true, false));
+        assert!(bbr.recommended_input_rtt_ratio(true, false) >= 1.35);
+        assert!(!bbr.is_recovering_confirmed());
+
+        // Video backlog immediately pushes recommended input pacing to throttle tier (>= 1.85).
+        assert!(!bbr.observe(2_000, Some(38), Some(5_000), false, true));
+        assert!(bbr.recommended_input_rtt_ratio(false, true) >= 1.85);
     }
 }
