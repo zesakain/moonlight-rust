@@ -27,6 +27,42 @@ object RustBridge {
     external fun nativeVideoQueueLimit(fps: Int): Int
     external fun nativeVideoQueueRecoveryDue(fps: Int, pending: Int, overloadMs: Long, sinceRefreshMs: Long): Boolean
     external fun nativeIdrCooldownReady(sinceLastIdrMs: Long, degraded: Boolean): Boolean
+    external fun nativeVideoQueueLimitForStream(
+        fps: Int,
+        width: Int,
+        height: Int,
+        bitrateKbps: Int,
+        unstable: Boolean,
+    ): Int
+    external fun nativeVideoQueueRecoveryDueForStream(
+        fps: Int,
+        pending: Int,
+        overloadMs: Long,
+        sinceRefreshMs: Long,
+        width: Int,
+        height: Int,
+        bitrateKbps: Int,
+        unstable: Boolean,
+    ): Boolean
+    external fun nativeIdrCooldownReadyForStream(
+        sinceLastIdrMs: Long,
+        degraded: Boolean,
+        width: Int,
+        height: Int,
+        bitrateKbps: Int,
+    ): Boolean
+    external fun nativeEvaluate1080pLowBwHint(
+        outHint: IntArray,
+        width: Int,
+        height: Int,
+        configuredFps: Int,
+        activeKbps: Int,
+        rttMs: Int,
+        jitterMs: Int,
+        poor: Boolean,
+        badWindows: Int,
+        goodWindows: Int,
+    ): Boolean
     external fun nativeObserveCongestion(state: IntArray, activeKbps: Int, ceilingKbps: Int, rttMs: Int, poor: Boolean): Int
     external fun nativeDestroyController(handle: Long)
     external fun nativePointerDownComponent(handle: Long, pointerId: Int, componentId: String, x: Float, y: Float, refW: Short, refH: Short): String

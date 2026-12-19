@@ -88,4 +88,58 @@ class SettingsRepository(context: Context) {
         prefs.edit().putBoolean("adaptive_bitrate", enabled).apply()
         if (!enabled || reset) bandwidthPrefs.edit().clear().apply()
     }
+
+    /**
+     * Adaptive FPS step-down (e.g. 60 -> 30) learned ONLY for unstable 1080p <10 Mbps links.
+     * High-bandwidth (>=10 Mbps) or non-1080p configs always return `config.fps` untouched.
+     */
+    fun learnedLowBw1080pFps(host: String, config: StreamConfig): Int {
+        if (!config.adaptiveBitrate || config.bitrateKbps >= 10_000 || config.width < 1920) {
+            return config.fps
+        }
+        val key = "${bandwidthKey(host, config)}:fps"
+        val age = System.currentTimeMillis() - bandwidthPrefs.getLong("$key:time", 0)
+        if (age !in 0..86_400_000L) return config.fps
+        return bandwidthPrefs.getInt(key, config.fps).coerceIn(30, config.fps)
+    }
+
+    fun saveLowBw1080pFps(host: String, config: StreamConfig, targetFps: Int) {
+        if (!prefs.getBoolean("adaptive_bitrate", true)) return
+        val key = "${bandwidthKey(host, config)}:fps"
+        if (targetFps <= 0 || targetFps >= config.fps) {
+            bandwidthPrefs.edit().remove(key).remove("$key:time").apply()
+        } else {
+            bandwidthPrefs.edit()
+                .putInt(key, targetFps.coerceIn(30, config.fps))
+                .putLong("$key:time", System.currentTimeMillis())
+                .apply()
+        }
+    }
+
+    /**
+     * Temporary 720p reconnect fallback learned ONLY when 1080p is persistently stalled <5 Mbps.
+     * Automatically expires after 24h or clears when the link recovers.
+     */
+    fun shouldSuggest720pFallback(host: String, config: StreamConfig): Boolean {
+        if (!config.adaptiveBitrate || config.bitrateKbps >= 10_000 || config.width < 1920) {
+            return false
+        }
+        val key = "${bandwidthKey(host, config)}:downscale720p"
+        val age = System.currentTimeMillis() - bandwidthPrefs.getLong("$key:time", 0)
+        if (age !in 0..86_400_000L) return false
+        return bandwidthPrefs.getBoolean(key, false)
+    }
+
+    fun save720pFallbackHint(host: String, config: StreamConfig, suggest: Boolean) {
+        if (!prefs.getBoolean("adaptive_bitrate", true)) return
+        val key = "${bandwidthKey(host, config)}:downscale720p"
+        if (!suggest) {
+            bandwidthPrefs.edit().remove(key).remove("$key:time").apply()
+        } else {
+            bandwidthPrefs.edit()
+                .putBoolean(key, true)
+                .putLong("$key:time", System.currentTimeMillis())
+                .apply()
+        }
+    }
 }

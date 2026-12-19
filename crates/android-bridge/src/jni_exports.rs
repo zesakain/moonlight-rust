@@ -49,6 +49,113 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeIdrCooldownReady
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeVideoQueueLimitForStream(
+    _env: JNIEnv,
+    _class: JClass,
+    fps: jint,
+    width: jint,
+    height: jint,
+    bitrate_kbps: jint,
+    unstable: jboolean,
+) -> jint {
+    moonlight_streaming::latency::video_queue_limit_for_stream(
+        fps.max(0) as u32,
+        width.max(0) as u32,
+        height.max(0) as u32,
+        bitrate_kbps.max(0) as u32,
+        unstable != 0,
+    ) as jint
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeVideoQueueRecoveryDueForStream(
+    _env: JNIEnv,
+    _class: JClass,
+    fps: jint,
+    pending: jint,
+    overload_ms: jlong,
+    since_refresh_ms: jlong,
+    width: jint,
+    height: jint,
+    bitrate_kbps: jint,
+    unstable: jboolean,
+) -> jboolean {
+    moonlight_streaming::latency::video_queue_recovery_due_for_stream(
+        fps.max(0) as u32,
+        pending.max(0) as u32,
+        overload_ms.max(0) as u64,
+        since_refresh_ms.max(0) as u64,
+        width.max(0) as u32,
+        height.max(0) as u32,
+        bitrate_kbps.max(0) as u32,
+        unstable != 0,
+    ) as jboolean
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeIdrCooldownReadyForStream(
+    _env: JNIEnv,
+    _class: JClass,
+    since_last_idr_ms: jlong,
+    degraded: jboolean,
+    width: jint,
+    height: jint,
+    bitrate_kbps: jint,
+) -> jboolean {
+    moonlight_streaming::latency::idr_cooldown_ready_for_stream(
+        since_last_idr_ms.max(0) as u64,
+        degraded != 0,
+        width.max(0) as u32,
+        height.max(0) as u32,
+        bitrate_kbps.max(0) as u32,
+    ) as jboolean
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeEvaluate1080pLowBwHint(
+    env: JNIEnv,
+    _class: JClass,
+    out_hint: JIntArray,
+    width: jint,
+    height: jint,
+    configured_fps: jint,
+    active_kbps: jint,
+    rtt_ms: jint,
+    jitter_ms: jint,
+    poor: jboolean,
+    bad_windows: jint,
+    good_windows: jint,
+) -> jboolean {
+    if env.get_array_length(&out_hint).ok() != Some(3) {
+        return 0;
+    }
+    let Some(hint) = moonlight_streaming::latency::evaluate_1080p_low_bw_hint(
+        width.max(0) as u32,
+        height.max(0) as u32,
+        configured_fps.max(0) as u32,
+        active_kbps.max(0) as u32,
+        u32::try_from(rtt_ms).ok(),
+        u32::try_from(jitter_ms).ok(),
+        poor != 0,
+        bad_windows.max(0) as u32,
+        good_windows.max(0) as u32,
+    ) else {
+        return 0;
+    };
+    let packed = [
+        hint.next_bitrate_kbps as i32,
+        hint.target_fps as i32,
+        i32::from(hint.suggest_720p_downscale),
+    ];
+    if env.set_int_array_region(&out_hint, 0, &packed).is_err() {
+        return 0;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeObserveCongestion(
     env: JNIEnv,
     _class: JClass,

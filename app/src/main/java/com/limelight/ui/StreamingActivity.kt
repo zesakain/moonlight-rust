@@ -1,6 +1,7 @@
 package com.limelight.ui
 
 import android.content.pm.ActivityInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Bundle
 import android.os.Handler
@@ -69,6 +70,11 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var congestionMonitor: Runnable? = null
     @Volatile
     private var connected = false
+    @Volatile
+    private var lowBw1080pUnstable = false
+    private var activeStreamWidth: Int = 0
+    private var activeStreamHeight: Int = 0
+    private var activeStreamBitrateKbps: Int = 0
 
     private var hostAddress: String = ""
     private var httpPort: Int = 47989
@@ -201,10 +207,33 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         val settingsRepo = SettingsRepository(this)
         val settings = settingsRepo.readStreamConfig()
         val bandwidthKey = "$hostAddress:$httpPort:$httpsPort"
-        val reqWidth = if (isControllerOnly) 640 else settings.width
-        val reqHeight = if (isControllerOnly) 360 else settings.height
-        val reqFps = if (isControllerOnly) 30 else settings.fps
-        val reqBitrate = if (isControllerOnly) 500 else settingsRepo.learnedBitrate(bandwidthKey, settings)
+        val learnedBitrate = if (isControllerOnly) 500 else settingsRepo.learnedBitrate(bandwidthKey, settings)
+        // Strict high-bandwidth isolation: temporary 720p/30fps fallback only applies when
+        // user configured 1080p+ <10 Mbps with adaptive bitrate enabled.
+        val use720pFallback = !isControllerOnly && settingsRepo.shouldSuggest720pFallback(bandwidthKey, settings)
+        val reqWidth = when {
+            isControllerOnly -> 640
+            use720pFallback -> 1280
+            else -> settings.width
+        }
+        val reqHeight = when {
+            isControllerOnly -> 360
+            use720pFallback -> 720
+            else -> settings.height
+        }
+        val reqFps = when {
+            isControllerOnly -> 30
+            use720pFallback -> 30
+            else -> settingsRepo.learnedLowBw1080pFps(bandwidthKey, settings)
+        }
+        val reqBitrate = learnedBitrate
+        activeStreamWidth = reqWidth
+        activeStreamHeight = reqHeight
+        activeStreamBitrateKbps = reqBitrate
+        lowBw1080pUnstable = false
+        if (use720pFallback) {
+            Log.i(TAG, "1080p <5Mbps unstable fallback active: temporarily negotiating 1280x720@30fps")
+        }
         val reqPlayAudioOnHost = if (isControllerOnly) true else settings.playAudioOnHost
 
         AudioMuteState.clientAudioMuted = reqPlayAudioOnHost
@@ -292,8 +321,16 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                             MoonBridge.VIDEO_FORMAT_AV1_MAIN8
                         }
                     else -> {
-                        val base = MoonBridge.VIDEO_FORMAT_H264 or MoonBridge.VIDEO_FORMAT_H265
-                        if (settings.enableHdr) base or MoonBridge.VIDEO_FORMAT_H265_MAIN10 else base
+                        var base = MoonBridge.VIDEO_FORMAT_H264 or MoonBridge.VIDEO_FORMAT_H265
+                        if (settings.enableHdr) base = base or MoonBridge.VIDEO_FORMAT_H265_MAIN10
+                        // 1080p <10 Mbps: prioritize AV1 (if HW decoder exists) > HEVC > H.264.
+                        // High-bandwidth (>=10 Mbps) LAN auto negotiation stays unchanged.
+                        if (reqWidth >= 1920 && reqBitrate < 10_000 && hasHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_AV1)) {
+                            base = base or MoonBridge.VIDEO_FORMAT_AV1_MAIN8
+                            if (settings.enableHdr) base = base or MoonBridge.VIDEO_FORMAT_AV1_MAIN10
+                            Log.i(TAG, "1080p <10Mbps: advertising HW AV1 + HEVC priority")
+                        }
+                        base
                     }
                 }
 
@@ -445,15 +482,34 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 // dependent compressed frames through common-c's IDR recovery path rather
                 // than skipping arbitrary P-frames and corrupting the reference chain.
                 val now = android.os.SystemClock.elapsedRealtime()
-                if (!isCodecConfig && !isKey && queueLimit > 0) {
+                val lowBwUnstable = lowBw1080pUnstable
+                val effectiveQueueLimit = if (lowBwUnstable) {
+                    try {
+                        RustBridge.nativeVideoQueueLimitForStream(
+                            decoderFps, activeStreamWidth, activeStreamHeight, activeStreamBitrateKbps, true,
+                        )
+                    } catch (_: UnsatisfiedLinkError) {
+                        queueLimit
+                    }
+                } else {
+                    queueLimit
+                }
+                if (!isCodecConfig && !isKey && effectiveQueueLimit > 0) {
                     val pending = MoonBridge.getPendingVideoFrames()
-                    if (pending > queueLimit) {
+                    if (pending > effectiveQueueLimit) {
                         if (overloadedSince == 0L) overloadedSince = now
+                        val sinceRefresh = if (lastRefresh == 0L) Long.MAX_VALUE else now - lastRefresh
                         val recover = try {
-                            RustBridge.nativeVideoQueueRecoveryDue(
-                                decoderFps, pending, now - overloadedSince,
-                                if (lastRefresh == 0L) Long.MAX_VALUE else now - lastRefresh,
-                            )
+                            if (lowBwUnstable) {
+                                RustBridge.nativeVideoQueueRecoveryDueForStream(
+                                    decoderFps, pending, now - overloadedSince, sinceRefresh,
+                                    activeStreamWidth, activeStreamHeight, activeStreamBitrateKbps, true,
+                                )
+                            } else {
+                                RustBridge.nativeVideoQueueRecoveryDue(
+                                    decoderFps, pending, now - overloadedSince, sinceRefresh,
+                                )
+                            }
                         } catch (_: UnsatisfiedLinkError) {
                             queueLimit = 0
                             false
@@ -478,9 +534,15 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 if (!ok) {
                     val sinceLastIdr = if (lastRefresh == 0L) Long.MAX_VALUE else now - lastRefresh
                     val canRequestIdr = try {
-                        RustBridge.nativeIdrCooldownReady(sinceLastIdr, StreamDiagnostics.connectionPoor)
+                        if (lowBwUnstable) {
+                            RustBridge.nativeIdrCooldownReadyForStream(
+                                sinceLastIdr, true, activeStreamWidth, activeStreamHeight, activeStreamBitrateKbps,
+                            )
+                        } else {
+                            RustBridge.nativeIdrCooldownReady(sinceLastIdr, StreamDiagnostics.connectionPoor)
+                        }
                     } catch (_: UnsatisfiedLinkError) {
-                        sinceLastIdr >= if (StreamDiagnostics.connectionPoor) 2_500L else 1_000L
+                        sinceLastIdr >= if (lowBwUnstable) 3_000L else if (StreamDiagnostics.connectionPoor) 2_500L else 1_000L
                     }
                     if (canRequestIdr) {
                         lastRefresh = now
@@ -683,6 +745,7 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     ) {
         congestionMonitor?.let { congestionHandler.removeCallbacks(it) }
         val state = IntArray(4)
+        val lowBwHint = IntArray(3)
         val monitor = object : Runnable {
             override fun run() {
                 if (!connected || streamStopped.get()) return
@@ -694,6 +757,7 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                     -1L
                 }
                 val rtt = if (packed < 0L) -1 else (packed ushr 32).toInt()
+                val jitter = if (packed < 0L) -1 else (packed and 0xFFFFFFFFL).toInt()
                 val recommendation = try {
                     RustBridge.nativeObserveCongestion(
                         state, activeKbps, settings.bitrateKbps, rtt, StreamDiagnostics.connectionPoor,
@@ -706,6 +770,37 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                     settingsRepo.saveLearnedBitrate(bandwidthKey, settings, recommendation)
                     StreamDiagnostics.nextBitrateKbps = recommendation
                     Log.i(TAG, "Rust congestion policy: next bitrate ${recommendation}kbps (active=${activeKbps}kbps)")
+                }
+                // Strict high-bandwidth isolation: only activate 1080p <10Mbps protections below 10 Mbps.
+                if (activeStreamWidth >= 1920 && activeKbps < 10_000) {
+                    val unstableNow = StreamDiagnostics.connectionPoor || jitter >= 25 || rtt >= 100
+                    lowBw1080pUnstable = unstableNow
+                    videoSink?.lowBw1080pUnstableMode = unstableNow
+                    val hasHint = try {
+                        RustBridge.nativeEvaluate1080pLowBwHint(
+                            lowBwHint, activeStreamWidth, activeStreamHeight, settings.fps,
+                            activeKbps, rtt, jitter, StreamDiagnostics.connectionPoor, state[1], state[2],
+                        )
+                    } catch (_: UnsatisfiedLinkError) {
+                        false
+                    }
+                    if (hasHint) {
+                        val burstBitrate = lowBwHint[0]
+                        val targetFps = lowBwHint[1]
+                        val suggest720p = lowBwHint[2] != 0
+                        if (burstBitrate > 0 && (recommendation == 0 || burstBitrate < recommendation)) {
+                            settingsRepo.saveLearnedBitrate(bandwidthKey, settings, burstBitrate)
+                            StreamDiagnostics.nextBitrateKbps = burstBitrate
+                        }
+                        if (targetFps > 0) {
+                            settingsRepo.saveLowBw1080pFps(bandwidthKey, settings, targetFps)
+                        }
+                        settingsRepo.save720pFallbackHint(bandwidthKey, settings, suggest720p)
+                        Log.i(
+                            TAG,
+                            "1080p <10Mbps policy: burstBitrate=${burstBitrate}kbps targetFps=$targetFps suggest720p=$suggest720p (rtt=${rtt}ms jitter=${jitter}ms)",
+                        )
+                    }
                 }
                 congestionHandler.postDelayed(this, 3000L)
             }
@@ -810,6 +905,18 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
+    private fun hasHardwareDecoder(mimeType: String): Boolean {
+        return try {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+                !info.isEncoder &&
+                    info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) } &&
+                    (android.os.Build.VERSION.SDK_INT < 29 || info.isHardwareAccelerated)
+            }
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun isLanAddress(host: String): Boolean {

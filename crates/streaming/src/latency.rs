@@ -35,6 +35,166 @@ pub fn idr_cooldown_ready(since_last_idr_ms: u64, degraded: bool) -> bool {
     since_last_idr_ms >= min_interval
 }
 
+/// Bitrate ceiling (kbps) below which 1080p+ unstable-link protections activate.
+/// Streams at or above 10 Mbps (e.g., LAN / high-bandwidth) are strictly isolated.
+pub const LOW_BW_1080P_THRESHOLD_KBPS: u32 = 10_000;
+
+/// Bitrate threshold (kbps) below which persistent 1080p congestion recommends
+/// stepping down temporarily to 720p on reconnect.
+pub const DOWNSCALE_720P_THRESHOLD_KBPS: u32 = 5_000;
+
+/// Strict high-bandwidth isolation guard for 1080p+ low-bandwidth unstable links.
+/// Returns `true` ONLY when resolution is >=1080p, bitrate is strictly below 10 Mbps,
+/// and the network exhibits real instability (`poor`, high jitter >=25ms, or RTT >=100ms).
+pub fn is_1080p_low_bw_unstable(
+    width: u32,
+    height: u32,
+    bitrate_kbps: u32,
+    rtt_ms: Option<u32>,
+    jitter_ms: Option<u32>,
+    poor: bool,
+) -> bool {
+    let is_1080p_plus = width >= 1920 || height >= 1080;
+    if !is_1080p_plus || bitrate_kbps == 0 || bitrate_kbps >= LOW_BW_1080P_THRESHOLD_KBPS {
+        return false;
+    }
+    poor || jitter_ms.is_some_and(|j| j >= 25) || rtt_ms.is_some_and(|r| r >= 100)
+}
+
+/// Stream-aware queue limit: identical to [`video_queue_limit`] on LAN/high-bandwidth,
+/// but tightens to ~80 ms (clamped 2..=4 frames) for 1080p <10 Mbps unstable streams
+/// so large fragmented I-frames and P-frames cannot accumulate multi-frame delay.
+pub fn video_queue_limit_for_stream(
+    fps: u32,
+    width: u32,
+    height: u32,
+    bitrate_kbps: u32,
+    unstable: bool,
+) -> u32 {
+    if !unstable
+        || bitrate_kbps == 0
+        || bitrate_kbps >= LOW_BW_1080P_THRESHOLD_KBPS
+        || (width < 1920 && height < 1080)
+    {
+        return video_queue_limit(fps);
+    }
+    if fps == 0 {
+        return 0;
+    }
+    (fps.saturating_mul(80) / 1000).clamp(2, 4)
+}
+
+/// Stream-aware queue recovery policy: identical to [`video_queue_recovery_due`] on
+/// LAN/high-bandwidth. On 1080p <10 Mbps unstable links, triggers flush faster
+/// (`overload_ms >= 120`) while enforcing a stricter 3.0s IDR cooldown so large
+/// 1080p keyframes have time to reassemble without causing an IDR storm.
+#[allow(clippy::too_many_arguments)]
+pub fn video_queue_recovery_due_for_stream(
+    fps: u32,
+    pending: u32,
+    overload_ms: u64,
+    since_refresh_ms: u64,
+    width: u32,
+    height: u32,
+    bitrate_kbps: u32,
+    unstable: bool,
+) -> bool {
+    let low_bw_1080p = unstable
+        && bitrate_kbps > 0
+        && bitrate_kbps < LOW_BW_1080P_THRESHOLD_KBPS
+        && (width >= 1920 || height >= 1080);
+    if !low_bw_1080p {
+        return video_queue_recovery_due(fps, pending, overload_ms, since_refresh_ms);
+    }
+    let limit = video_queue_limit_for_stream(fps, width, height, bitrate_kbps, true);
+    limit != 0 && pending > limit && overload_ms >= 120 && since_refresh_ms >= 3_000
+}
+
+/// Stream-aware IDR cooldown: identical to [`idr_cooldown_ready`] on LAN/high-bandwidth.
+/// On degraded 1080p <10 Mbps links, enforces 3.0s between IDR requests to prevent
+/// fragmented 1080p I-frame storms.
+pub fn idr_cooldown_ready_for_stream(
+    since_last_idr_ms: u64,
+    degraded: bool,
+    width: u32,
+    height: u32,
+    bitrate_kbps: u32,
+) -> bool {
+    let low_bw_1080p = degraded
+        && bitrate_kbps > 0
+        && bitrate_kbps < LOW_BW_1080P_THRESHOLD_KBPS
+        && (width >= 1920 || height >= 1080);
+    if !low_bw_1080p {
+        return idr_cooldown_ready(since_last_idr_ms, degraded);
+    }
+    since_last_idr_ms >= 3_000
+}
+
+/// Adaptive profile hint produced ONLY for unstable 1080p <10 Mbps links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LowBw1080pHint {
+    /// Burst-trimmed next-session bitrate (kbps), or `0` if unchanged.
+    pub next_bitrate_kbps: u32,
+    /// Graceful FPS step-down (e.g. `30` when configured `>30`), or `0` if unchanged.
+    pub target_fps: u32,
+    /// `true` when 1080p is persistently stalled below 5 Mbps and 720p is advised on reconnect.
+    pub suggest_720p_downscale: bool,
+}
+
+/// Evaluates burst-cutting bitrate, graceful FPS step-down (60 -> 30 fps), and temporary
+/// 720p reconnect fallback for 1080p <10 Mbps unstable streams.
+///
+/// Strictly returns `None` for any high-bandwidth (>=10 Mbps) or non-1080p stream.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_1080p_low_bw_hint(
+    width: u32,
+    height: u32,
+    configured_fps: u32,
+    active_kbps: u32,
+    rtt_ms: Option<u32>,
+    jitter_ms: Option<u32>,
+    poor: bool,
+    bad_windows: u32,
+    good_windows: u32,
+) -> Option<LowBw1080pHint> {
+    let is_1080p_plus = width >= 1920 || height >= 1080;
+    if !is_1080p_plus || active_kbps == 0 || active_kbps >= LOW_BW_1080P_THRESHOLD_KBPS {
+        return None;
+    }
+
+    // Recovery hysteresis: after 10 consecutive healthy windows, restore configured FPS & 1080p.
+    if good_windows >= 10 && !poor && jitter_ms.is_none_or(|j| j < 20) {
+        return Some(LowBw1080pHint {
+            next_bitrate_kbps: 0,
+            target_fps: configured_fps,
+            suggest_720p_downscale: false,
+        });
+    }
+
+    let unstable = is_1080p_low_bw_unstable(width, height, active_kbps, rtt_ms, jitter_ms, poor);
+    if !unstable || bad_windows < 2 {
+        return None;
+    }
+
+    // Cut bitrate bursts aggressively (-45%) while preserving a liveable floor.
+    let floor = if active_kbps > 2_500 { 1_500 } else { 750 };
+    let next_bitrate = (active_kbps * 55 / 100).max(floor).min(active_kbps);
+    // Step down FPS from 60+ -> 30 so bits-per-frame double and 1080p I-frames shrink.
+    let target_fps = if configured_fps > 30 { 30 } else { 0 };
+    // Below 5 Mbps with 3+ sustained bad windows, advise temporary 720p on next connect.
+    let suggest_720p = active_kbps < DOWNSCALE_720P_THRESHOLD_KBPS && bad_windows >= 3;
+
+    Some(LowBw1080pHint {
+        next_bitrate_kbps: if next_bitrate < active_kbps {
+            next_bitrate
+        } else {
+            0
+        },
+        target_fps,
+        suggest_720p_downscale: suggest_720p,
+    })
+}
+
 /// Session-local congestion observer. The compatibility protocol negotiates a
 /// fixed bitrate, so recommendations apply to the NEXT connection only.
 /// Observe every three seconds while connected. A stable high WAN RTT alone is
@@ -267,5 +427,107 @@ mod tests {
         assert!(!idr_cooldown_ready(1_500, true));
         assert!(!idr_cooldown_ready(2_499, true));
         assert!(idr_cooldown_ready(2_500, true));
+    }
+
+    #[test]
+    fn low_bw_1080p_unstable_bounds_backlog_prevents_idr_storm_and_steps_down_gracefully() {
+        // 1080p @ 6 Mbps with high jitter (40ms) -> unstable guard activates.
+        assert!(is_1080p_low_bw_unstable(
+            1920,
+            1080,
+            6_000,
+            Some(85),
+            Some(40),
+            false
+        ));
+
+        // Queue limit tightens from 9 frames (60fps normal) to 4 frames so backlog never piles up.
+        assert_eq!(video_queue_limit(60), 9);
+        assert_eq!(video_queue_limit_for_stream(60, 1920, 1080, 6_000, true), 4);
+
+        // Faster backlog detection (120ms vs 250ms) + strict 3.0s IDR storm cooldown.
+        assert!(!video_queue_recovery_due_for_stream(
+            60, 5, 119, 3_500, 1920, 1080, 6_000, true
+        ));
+        assert!(!video_queue_recovery_due_for_stream(
+            60, 5, 150, 2_999, 1920, 1080, 6_000, true
+        ));
+        assert!(video_queue_recovery_due_for_stream(
+            60, 5, 150, 3_000, 1920, 1080, 6_000, true
+        ));
+        assert!(!idr_cooldown_ready_for_stream(
+            2_500, true, 1920, 1080, 6_000
+        ));
+        assert!(idr_cooldown_ready_for_stream(
+            3_000, true, 1920, 1080, 6_000
+        ));
+
+        // 2 bad windows at 1080p 6 Mbps + jitter -> -45% burst cut (3.3 Mbps) + FPS step-down 60 -> 30.
+        let hint =
+            evaluate_1080p_low_bw_hint(1920, 1080, 60, 6_000, Some(120), Some(35), true, 2, 0)
+                .expect("should produce 1080p <10Mbps hint");
+        assert_eq!(hint.next_bitrate_kbps, 3_300);
+        assert_eq!(hint.target_fps, 30);
+        assert!(!hint.suggest_720p_downscale);
+
+        // Persistent congestion below 5 Mbps (3 bad windows) -> recommends temporary 720p on reconnect.
+        let severe =
+            evaluate_1080p_low_bw_hint(1920, 1080, 60, 4_000, Some(180), Some(45), true, 3, 0)
+                .expect("should produce <5Mbps 720p fallback hint");
+        assert_eq!(severe.next_bitrate_kbps, 2_200);
+        assert_eq!(severe.target_fps, 30);
+        assert!(severe.suggest_720p_downscale);
+
+        // Recovery hysteresis: 10 consecutive healthy windows restore 60 fps and clear 720p fallback.
+        let recovered =
+            evaluate_1080p_low_bw_hint(1920, 1080, 60, 4_000, Some(22), Some(4), false, 0, 10)
+                .expect("should emit recovery hint after 10 good windows");
+        assert_eq!(recovered.target_fps, 60);
+        assert!(!recovered.suggest_720p_downscale);
+    }
+
+    #[test]
+    fn high_bandwidth_1080p_lan_is_strictly_isolated_from_low_bw_optimizations() {
+        // 1080p @ 10 Mbps (boundary) and 50 Mbps LAN must NEVER trigger low-bw 1080p overrides.
+        for kbps in [10_000u32, 35_000, 80_000] {
+            assert!(!is_1080p_low_bw_unstable(
+                1920,
+                1080,
+                kbps,
+                Some(200),
+                Some(60),
+                true
+            ));
+            assert_eq!(
+                video_queue_limit_for_stream(60, 1920, 1080, kbps, true),
+                video_queue_limit(60)
+            );
+            assert_eq!(
+                video_queue_recovery_due_for_stream(60, 10, 200, 2_500, 1920, 1080, kbps, true),
+                video_queue_recovery_due(60, 10, 200, 2_500)
+            );
+            assert_eq!(
+                idr_cooldown_ready_for_stream(1_000, false, 1920, 1080, kbps),
+                idr_cooldown_ready(1_000, false)
+            );
+            assert_eq!(
+                evaluate_1080p_low_bw_hint(1920, 1080, 60, kbps, Some(150), Some(50), true, 3, 0),
+                None
+            );
+        }
+
+        // Stable 1080p <10 Mbps with low RTT/jitter also stays untouched.
+        assert!(!is_1080p_low_bw_unstable(
+            1920,
+            1080,
+            8_000,
+            Some(18),
+            Some(5),
+            false
+        ));
+        assert_eq!(
+            evaluate_1080p_low_bw_hint(1920, 1080, 60, 8_000, Some(18), Some(5), false, 0, 5),
+            None
+        );
     }
 }

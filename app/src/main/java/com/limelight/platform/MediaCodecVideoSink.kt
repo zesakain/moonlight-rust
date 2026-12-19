@@ -24,6 +24,11 @@ class MediaCodecVideoSink(
 ) {
     private val lock = Any()
     @Volatile private var stopped = false
+    /**
+     * Strictly gated to 1080p+ <10 Mbps unstable links.
+     * Defaults to false so LAN / high-bandwidth (>10 Mbps) behavior is 100% unchanged.
+     */
+    @Volatile var lowBw1080pUnstableMode: Boolean = false
     private var codec: MediaCodec? = null
     private val bufferInfo = MediaCodec.BufferInfo()
     private var outputThread: Thread? = null
@@ -125,7 +130,8 @@ class MediaCodecVideoSink(
     ): Boolean {
         if (stopped) return true
         if (length !in 1..data.size) return false
-        val deadline = SystemClock.elapsedRealtime() + 40
+        val waitBudgetMs = if (lowBw1080pUnstableMode) 20L else 40L
+        val deadline = SystemClock.elapsedRealtime() + waitBudgetMs
         while (!stopped) {
             synchronized(lock) {
                 if (stopped) return true
@@ -189,9 +195,11 @@ class MediaCodecVideoSink(
 
     private fun drainOutputs(decoder: MediaCodec) {
         var pendingIdx = -1
-        // Limit work per lock acquisition, even during a jitter burst.
+        // On 1080p <10 Mbps unstable links, drain deeper (16) so latest-frame-wins
+        // discards any accumulated burst backlog; LAN/high-bw stays at 8.
+        val maxDrain = if (lowBw1080pUnstableMode) 16 else 8
         try {
-            repeat(8) {
+            repeat(maxDrain) {
                 if (stopped) return@repeat
                 val idx = decoder.dequeueOutputBuffer(bufferInfo, 0L)
                 when {
