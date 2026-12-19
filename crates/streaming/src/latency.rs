@@ -491,6 +491,197 @@ impl CongestionObserver {
     }
 }
 
+// ---------------------------------------------------------------------------
+// BBR-inspired Congestion Estimator (Client-side only)
+// Inspired by Google's BBR congestion control algorithm (Cardwell et al.)
+// ---------------------------------------------------------------------------
+
+/// Sliding window (ms) for tracking minimum round-trip propagation time (`RTprop`).
+pub const RTPROP_WINDOW_MS: u64 = 10_000;
+
+/// Number of recent throughput samples retained in the windowed `BtlBw` max filter.
+pub const BTLBW_WINDOW_SAMPLES: usize = 10;
+
+/// Number of recent RTT samples retained in the windowed `RTprop` min filter (zero allocation).
+const RTPROP_WINDOW_SLOTS: usize = 16;
+
+/// Queuing inflation ratio (`current_rtt / RTprop`) at or below which the path is clean.
+pub const BBR_RTT_RATIO_CLEAN: f32 = 1.3;
+
+/// Queuing inflation ratio above which the path is suspected of bufferbloat.
+pub const BBR_RTT_RATIO_ELEVATED: f32 = 1.6;
+
+/// Consecutive elevated windows accompanied by real loss or video queue backlog
+/// required before confirming `RECOVERING` (prevents input-induced false positives).
+pub const BBR_CONFIRM_WINDOWS: u32 = 2;
+
+/// Client-side BBR-inspired `RTprop` + `BtlBw` estimator.
+///
+/// Inspired by Google's BBR congestion control algorithm (Cardwell et al.).
+/// Does not modify Sunshine/Apollo's UDP or RTSP wire protocol.
+/// Uses fixed-size arrays (zero heap allocation in hot paths).
+#[derive(Debug, Clone, Copy)]
+pub struct BbrEstimator {
+    rtt_samples: [(u64, u32); RTPROP_WINDOW_SLOTS],
+    rtt_head: usize,
+    rtt_len: usize,
+    rtprop_ms: u32,
+    current_rtt_ms: u32,
+    bw_samples: [u32; BTLBW_WINDOW_SAMPLES],
+    bw_head: usize,
+    bw_len: usize,
+    btlbw_kbps: u32,
+    confirmed_bad_windows: u32,
+    recovering_confirmed: bool,
+}
+
+impl Default for BbrEstimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BbrEstimator {
+    pub const fn new() -> Self {
+        Self {
+            rtt_samples: [(0, 0); RTPROP_WINDOW_SLOTS],
+            rtt_head: 0,
+            rtt_len: 0,
+            rtprop_ms: 0,
+            current_rtt_ms: 0,
+            bw_samples: [0; BTLBW_WINDOW_SAMPLES],
+            bw_head: 0,
+            bw_len: 0,
+            btlbw_kbps: 0,
+            confirmed_bad_windows: 0,
+            recovering_confirmed: false,
+        }
+    }
+
+    /// Feeds one observation window into the estimator.
+    ///
+    /// Returns `true` ONLY when real bufferbloat/congestion is confirmed:
+    /// `rtt_ratio > BBR_RTT_RATIO_ELEVATED` sustained for `>= BBR_CONFIRM_WINDOWS`
+    /// consecutive windows **accompanied by** real packet loss (`has_loss`) or
+    /// sustained video queue backlog (`has_backlog`).
+    ///
+    /// Brief RTT spikes caused by dense virtual-controller input without loss or
+    /// backlog will raise [`Self::rtt_ratio`] (allowing adaptive input pacing)
+    /// without triggering a false `RECOVERING` transition.
+    pub fn observe(
+        &mut self,
+        now_ms: u64,
+        rtt_ms: Option<u32>,
+        received_kbps: Option<u32>,
+        has_loss: bool,
+        has_backlog: bool,
+    ) -> bool {
+        if let Some(rtt) = rtt_ms.filter(|&r| (1..=60_000).contains(&r)) {
+            self.current_rtt_ms = rtt;
+            self.push_rtt_sample(now_ms, rtt);
+            self.recompute_rtprop(now_ms);
+        }
+
+        // Only fold delivered throughput into BtlBw when queue is not building up.
+        if !has_backlog && let Some(bw) = received_kbps.filter(|&b| b > 0) {
+            self.bw_samples[self.bw_head] = bw;
+            self.bw_head = (self.bw_head + 1) % BTLBW_WINDOW_SAMPLES;
+            if self.bw_len < BTLBW_WINDOW_SAMPLES {
+                self.bw_len += 1;
+            }
+            let mut max_bw = 0u32;
+            for &sample in &self.bw_samples[..self.bw_len] {
+                if sample > max_bw {
+                    max_bw = sample;
+                }
+            }
+            self.btlbw_kbps = max_bw;
+        }
+
+        let ratio = self.rtt_ratio();
+        let inflated = ratio > BBR_RTT_RATIO_ELEVATED;
+        let corroborated = has_loss || has_backlog;
+
+        if inflated && corroborated {
+            self.confirmed_bad_windows = self.confirmed_bad_windows.saturating_add(1).min(10);
+            if self.confirmed_bad_windows >= BBR_CONFIRM_WINDOWS {
+                self.recovering_confirmed = true;
+            }
+        } else if ratio <= BBR_RTT_RATIO_CLEAN && !corroborated {
+            self.confirmed_bad_windows = 0;
+            self.recovering_confirmed = false;
+        } else {
+            // Transient RTT spike without loss/backlog (or loss with clean RTT):
+            // do not escalate to RECOVERING; gently decay confirmation counter.
+            self.confirmed_bad_windows = self.confirmed_bad_windows.saturating_sub(1);
+            if self.confirmed_bad_windows == 0 {
+                self.recovering_confirmed = false;
+            }
+        }
+
+        self.recovering_confirmed
+    }
+
+    fn push_rtt_sample(&mut self, now_ms: u64, rtt_ms: u32) {
+        self.rtt_samples[self.rtt_head] = (now_ms, rtt_ms);
+        self.rtt_head = (self.rtt_head + 1) % RTPROP_WINDOW_SLOTS;
+        if self.rtt_len < RTPROP_WINDOW_SLOTS {
+            self.rtt_len += 1;
+        }
+    }
+
+    fn recompute_rtprop(&mut self, now_ms: u64) {
+        let mut min_rtt = u32::MAX;
+        for &(ts, rtt) in &self.rtt_samples[..self.rtt_len] {
+            if rtt > 0 && now_ms.saturating_sub(ts) <= RTPROP_WINDOW_MS && rtt < min_rtt {
+                min_rtt = rtt;
+            }
+        }
+        self.rtprop_ms = if min_rtt == u32::MAX {
+            self.current_rtt_ms
+        } else {
+            min_rtt
+        };
+    }
+
+    /// Baseline clean-path RTT (`RTprop`) in milliseconds over the 10-second window.
+    pub fn rtprop_ms(&self) -> u32 {
+        self.rtprop_ms
+    }
+
+    /// Latest valid RTT sample in milliseconds.
+    pub fn current_rtt_ms(&self) -> u32 {
+        self.current_rtt_ms
+    }
+
+    /// Windowed maximum delivered bandwidth (`BtlBw`) in kbps (0 if no samples yet).
+    pub fn btlbw_kbps(&self) -> u32 {
+        self.btlbw_kbps
+    }
+
+    /// Queuing inflation ratio: `current_rtt / RTprop`. Returns `1.0` until baseline exists.
+    pub fn rtt_ratio(&self) -> f32 {
+        if self.rtprop_ms == 0 || self.current_rtt_ms == 0 {
+            return 1.0;
+        }
+        (self.current_rtt_ms as f32 / self.rtprop_ms as f32).max(1.0)
+    }
+
+    /// Returns `true` when the path is close to `RTprop` (`rtt_ratio <= 1.3`).
+    pub fn is_clean(&self) -> bool {
+        self.rtt_ratio() <= BBR_RTT_RATIO_CLEAN
+    }
+
+    /// Returns `true` only when elevated RTT is corroborated by loss or backlog.
+    pub fn is_recovering_confirmed(&self) -> bool {
+        self.recovering_confirmed
+    }
+
+    pub fn confirmed_bad_windows(&self) -> u32 {
+        self.confirmed_bad_windows
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,5 +1125,77 @@ mod tests {
             video_queue_limit_for_stream(24, 1920, 1080, 30_000, false),
             3
         );
+    }
+
+    #[test]
+    fn bbr_dense_input_rtt_spike_without_loss_does_not_trigger_false_recovering() {
+        let mut bbr = BbrEstimator::new();
+
+        // Establish clean baseline RTprop = 20 ms and BtlBw = 8_000 kbps.
+        assert!(!bbr.observe(0, Some(20), Some(8_000), false, false));
+        assert_eq!(bbr.rtprop_ms(), 20);
+        assert_eq!(bbr.btlbw_kbps(), 8_000);
+        assert!(bbr.is_clean());
+
+        // Brief RTT spikes caused by heavy input bursts WITHOUT packet loss or video backlog.
+        for i in 1..=4u64 {
+            let triggered = bbr.observe(i * 1_000, Some(50), Some(7_800), false, false);
+            assert!(
+                !triggered,
+                "RTT spike without loss or backlog must NOT trigger false RECOVERING"
+            );
+            assert!(
+                bbr.rtt_ratio() > BBR_RTT_RATIO_ELEVATED,
+                "rtt_ratio must rise so adaptive input pacing can throttle PPS"
+            );
+            assert!(!bbr.is_clean());
+        }
+        assert!(!bbr.is_recovering_confirmed());
+        assert_eq!(bbr.confirmed_bad_windows(), 0);
+
+        // Once RTT settles back near RTprop, path is clean again.
+        assert!(!bbr.observe(5_000, Some(22), Some(8_000), false, false));
+        assert!(bbr.is_clean());
+    }
+
+    #[test]
+    fn bbr_real_bufferbloat_with_loss_or_backlog_triggers_recovering_promptly() {
+        let mut bbr = BbrEstimator::new();
+
+        // Clean baseline: RTprop = 25 ms, BtlBw = 10_000 kbps.
+        assert!(!bbr.observe(0, Some(25), Some(10_000), false, false));
+        assert_eq!(bbr.rtprop_ms(), 25);
+        assert_eq!(bbr.btlbw_kbps(), 10_000);
+
+        // 1st elevated window with real loss: not yet confirmed (single-window guard).
+        assert!(!bbr.observe(1_000, Some(75), Some(4_000), true, false));
+        assert_eq!(bbr.confirmed_bad_windows(), 1);
+        assert!(!bbr.is_recovering_confirmed());
+
+        // 2nd consecutive elevated window with video backlog: confirms RECOVERING immediately.
+        assert!(bbr.observe(2_000, Some(90), Some(3_000), false, true));
+        assert!(bbr.is_recovering_confirmed());
+        // Throughput during backlog must NOT inflate BtlBw.
+        assert_eq!(bbr.btlbw_kbps(), 10_000);
+
+        // Recovery: RTT returns close to RTprop with zero loss/backlog -> clears flag.
+        assert!(!bbr.observe(3_000, Some(28), Some(9_500), false, false));
+        assert!(!bbr.is_recovering_confirmed());
+        assert!(bbr.is_clean());
+    }
+
+    #[test]
+    fn bbr_rtprop_window_expires_stale_baseline_after_10_seconds() {
+        let mut bbr = BbrEstimator::new();
+        bbr.observe(0, Some(15), Some(5_000), false, false);
+        assert_eq!(bbr.rtprop_ms(), 15);
+
+        // Within 10s window, 15 ms remains RTprop.
+        bbr.observe(8_000, Some(30), Some(5_000), false, false);
+        assert_eq!(bbr.rtprop_ms(), 15);
+
+        // Beyond 10s window (11_000 ms), old 15 ms sample expires and RTprop updates to 30 ms.
+        bbr.observe(11_000, Some(35), Some(5_000), false, false);
+        assert_eq!(bbr.rtprop_ms(), 30);
     }
 }

@@ -5,8 +5,10 @@
 //! - Latest-state-wins coalescing for analog/gamepad, saturating accumulation for mouse/scroll.
 //! - Analog micro-deadzone (`256 / 32767`) so touchscreen noise does not flood the link.
 //! - Strict token-bucket hard cap (`< 300 Kbps`, target ideal `30–80 Kbps`) including IP+UDP overhead.
-//! - Adaptive tick rate (`120 Hz` normal, `60 Hz` degraded) + delta-only sending + idle heartbeat.
+//! - Adaptive tick rate (`120 Hz` normal, `60 Hz` paced, `~45 Hz` throttled) driven by `rtt_ratio`.
 //! - `ReleaseAll` always bypasses rate limiting so held keys/buttons never get stuck.
+//!
+//! Inspired by Google's BBR congestion control algorithm (Cardwell et al.).
 
 use std::collections::VecDeque;
 use std::io::ErrorKind;
@@ -40,8 +42,61 @@ pub const INPUT_TICK_INTERVAL_NORMAL: Duration = Duration::from_millis(8);
 /// Degraded-network input scheduler tick interval (`60 Hz` ≈ 16.7 ms).
 pub const INPUT_TICK_INTERVAL_DEGRADED: Duration = Duration::from_millis(16);
 
+/// BBR-style paced tick interval (`60 Hz` ≈ 16.7 ms) when `rtt_ratio` starts inflating (`1.3 < r <= 1.8`).
+pub const INPUT_TICK_INTERVAL_BBR_PACED: Duration = Duration::from_millis(16);
+
+/// BBR-style throttled tick interval (`~45 Hz` ≈ 22 ms) when `rtt_ratio` indicates uplink bloat (`> 1.8`).
+pub const INPUT_TICK_INTERVAL_BBR_THROTTLED: Duration = Duration::from_millis(22);
+
+/// Clean-path RTT inflation ratio (`current_rtt / RTprop <= 1.3`): keep full normal tick rate.
+pub const BBR_RTT_RATIO_CLEAN: f32 = 1.3;
+
+/// Congested uplink RTT inflation ratio (`current_rtt / RTprop > 1.8`): throttle PPS to ~45 Hz.
+pub const BBR_RTT_RATIO_CONGESTED: f32 = 1.8;
+
 /// Micro-deadzone for analog axes (out of `32_767`, ~0.78%) suppressing touchscreen jitter noise.
 pub const ANALOG_MICRO_DEADZONE: i16 = 256;
+
+/// Tighter micro-deadzone (out of `32_767`, ~1.56%) applied during BBR-style uplink pacing.
+pub const ANALOG_MICRO_DEADZONE_PACED: i16 = 512;
+
+/// Inspired by Google's BBR congestion control algorithm (Cardwell et al.).
+/// Selects the adaptive input scheduler tick interval from `rtt_ratio` (`current_rtt / RTprop`).
+///
+/// - Clean pipe (`rtt_ratio <= 1.3`, not degraded): `120 Hz` (`8 ms`).
+/// - Mild inflation (`1.3 < rtt_ratio <= 1.8`): `60 Hz` (`16 ms`).
+/// - Elevated uplink queue (`rtt_ratio > 1.8`): `~45 Hz` (`22 ms`).
+#[inline]
+pub fn bbr_input_tick_interval(rtt_ratio: f32, degraded: bool) -> Duration {
+    let ratio = if rtt_ratio.is_finite() {
+        rtt_ratio.max(1.0)
+    } else {
+        1.0
+    };
+    if ratio > BBR_RTT_RATIO_CONGESTED {
+        INPUT_TICK_INTERVAL_BBR_THROTTLED
+    } else if degraded || ratio > BBR_RTT_RATIO_CLEAN {
+        INPUT_TICK_INTERVAL_BBR_PACED
+    } else {
+        INPUT_TICK_INTERVAL_NORMAL
+    }
+}
+
+/// Inspired by Google's BBR congestion control algorithm (Cardwell et al.).
+/// Tightens analog coalescing deadzone while uplink RTT is inflating above `RTprop`.
+#[inline]
+pub fn bbr_analog_deadzone(rtt_ratio: f32, degraded: bool) -> i16 {
+    let ratio = if rtt_ratio.is_finite() {
+        rtt_ratio.max(1.0)
+    } else {
+        1.0
+    };
+    if degraded || ratio > BBR_RTT_RATIO_CLEAN {
+        ANALOG_MICRO_DEADZONE_PACED
+    } else {
+        ANALOG_MICRO_DEADZONE
+    }
+}
 
 /// Consecutive non-WouldBlock socket errors before rebinding the UDP socket.
 const REBIND_ERROR_THRESHOLD: u32 = 3;
@@ -187,11 +242,11 @@ fn estimate_wire_bytes(payload: &ControllerOnlyPayload) -> usize {
 
 /// Applies micro-deadzone suppression to an analog axis delta check.
 #[inline]
-fn analog_changed(prev: i16, next: i16) -> bool {
+fn analog_changed(prev: i16, next: i16, deadzone: i16) -> bool {
     if next == 0 && prev != 0 {
         return true; // Always transmit return-to-center cleanly.
     }
-    prev.abs_diff(next) > ANALOG_MICRO_DEADZONE as u16
+    prev.abs_diff(next) > deadzone.max(0) as u16
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -229,14 +284,14 @@ impl GamepadSnapshot {
         }
     }
 
-    fn differs_meaningfully(&self, other: &Self) -> bool {
+    fn differs_meaningfully(&self, other: &Self, deadzone: i16) -> bool {
         self.buttons != other.buttons
             || self.left_trigger.abs_diff(other.left_trigger) > 1
             || self.right_trigger.abs_diff(other.right_trigger) > 1
-            || analog_changed(self.left_stick_x, other.left_stick_x)
-            || analog_changed(self.left_stick_y, other.left_stick_y)
-            || analog_changed(self.right_stick_x, other.right_stick_x)
-            || analog_changed(self.right_stick_y, other.right_stick_y)
+            || analog_changed(self.left_stick_x, other.left_stick_x, deadzone)
+            || analog_changed(self.left_stick_y, other.left_stick_y, deadzone)
+            || analog_changed(self.right_stick_x, other.right_stick_x, deadzone)
+            || analog_changed(self.right_stick_y, other.right_stick_y, deadzone)
     }
 }
 
@@ -256,9 +311,12 @@ pub struct SessionStats {
     pub deduped_gamepad: u64,
     pub dropped_discrete: u64,
     pub heartbeats_sent: u64,
+    /// Latest BBR-style RTT ratio (`current_rtt / RTprop`) scaled by 100 (e.g. `130` = `1.30x`).
+    pub current_rtt_ratio_x100: u32,
+    /// Active adaptive scheduler tick rate in Hz (`120`, `60`, or `45`).
+    pub current_tick_hz: u32,
 }
 
-#[derive(Default)]
 struct PendingInputState {
     latest_gamepad: Option<ControllerOnlyPayload>,
     last_sent_gamepad: Option<GamepadSnapshot>,
@@ -270,8 +328,33 @@ struct PendingInputState {
     release_all_pending: bool,
     heartbeat_requested: bool,
     degraded: bool,
+    rtt_ratio: f32,
     shutdown: bool,
     stats: SessionStats,
+}
+
+impl Default for PendingInputState {
+    fn default() -> Self {
+        Self {
+            latest_gamepad: None,
+            last_sent_gamepad: None,
+            pending_mouse_dx: 0,
+            pending_mouse_dy: 0,
+            pending_scroll_dx: 0,
+            pending_scroll_dy: 0,
+            discrete_queue: VecDeque::new(),
+            release_all_pending: false,
+            heartbeat_requested: false,
+            degraded: false,
+            rtt_ratio: 1.0,
+            shutdown: false,
+            stats: SessionStats {
+                current_rtt_ratio_x100: 100,
+                current_tick_hz: 120,
+                ..SessionStats::default()
+            },
+        }
+    }
 }
 
 impl PendingInputState {
@@ -294,12 +377,14 @@ impl PendingInputState {
         match payload {
             ControllerOnlyPayload::Gamepad { .. } => {
                 // Micro-deadzone + delta-only suppression when nothing is pending.
+                // Tightens automatically when BBR rtt_ratio rises above 1.3.
+                let deadzone = bbr_analog_deadzone(self.rtt_ratio, self.degraded);
                 if self.latest_gamepad.is_none()
                     && let (Some(prev), Some(next)) = (
                         self.last_sent_gamepad,
                         GamepadSnapshot::from_payload(&payload),
                     )
-                    && !prev.differs_meaningfully(&next)
+                    && !prev.differs_meaningfully(&next, deadzone)
                 {
                     self.stats.deduped_gamepad += 1;
                     return;
@@ -436,6 +521,28 @@ impl ControllerOnlySession {
         let (lock, _) = &*self.shared;
         if let Ok(mut state) = lock.lock() {
             state.degraded = degraded;
+            let tick = bbr_input_tick_interval(state.rtt_ratio, state.degraded);
+            state.stats.current_tick_hz = (1_000 / tick.as_millis().max(1)) as u32;
+        }
+    }
+
+    /// Updates the BBR-style `rtt_ratio` (`current_rtt / RTprop`) for adaptive input pacing.
+    ///
+    /// - `<= 1.3`: clean pipe, immediately restores `120 Hz` (`8 ms`) and normal deadzone (`256`).
+    /// - `1.3..=1.8`: mild queue inflation, paces to `60 Hz` (`16 ms`) with deadzone `512`.
+    /// - `> 1.8`: congested uplink, throttles to `~45 Hz` (`22 ms`) with deadzone `512`.
+    pub fn set_rtt_ratio(&self, rtt_ratio: f32) {
+        let ratio = if rtt_ratio.is_finite() {
+            rtt_ratio.clamp(1.0, 10.0)
+        } else {
+            1.0
+        };
+        let (lock, _) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.rtt_ratio = ratio;
+            state.stats.current_rtt_ratio_x100 = (ratio * 100.0).round() as u32;
+            let tick = bbr_input_tick_interval(state.rtt_ratio, state.degraded);
+            state.stats.current_tick_hz = (1_000 / tick.as_millis().max(1)) as u32;
         }
     }
 
@@ -509,12 +616,8 @@ fn run_worker(
             if state.shutdown {
                 (true, state.degraded)
             } else {
-                // Enforce adaptive tick pacing (120 Hz normal / 60 Hz degraded) so micro bursts coalesce.
-                let min_tick = if state.degraded {
-                    INPUT_TICK_INTERVAL_DEGRADED
-                } else {
-                    INPUT_TICK_INTERVAL_NORMAL
-                };
+                // Enforce BBR-style adaptive tick pacing (120 Hz clean / 60 Hz paced / ~45 Hz throttled).
+                let min_tick = bbr_input_tick_interval(state.rtt_ratio, state.degraded);
                 if !state.release_all_pending && state.discrete_queue.is_empty() {
                     let elapsed = last_tick.elapsed();
                     if elapsed < min_tick {
@@ -630,8 +733,50 @@ mod tests {
 
     #[test]
     fn micro_deadzone_suppresses_noise_but_passes_real_movement_and_center() {
-        assert!(!analog_changed(1000, 1100)); // within 256 deadzone
-        assert!(analog_changed(1000, 1500)); // real movement
-        assert!(analog_changed(100, 0)); // return-to-center always passes
+        assert!(!analog_changed(1000, 1100, ANALOG_MICRO_DEADZONE)); // within 256 deadzone
+        assert!(analog_changed(1000, 1500, ANALOG_MICRO_DEADZONE)); // real movement
+        assert!(analog_changed(100, 0, ANALOG_MICRO_DEADZONE)); // return-to-center always passes
+    }
+
+    #[test]
+    fn bbr_adaptive_input_pacing_scales_tick_rate_and_deadzone_with_rtt_ratio() {
+        // Clean path (<= 1.3): normal 120 Hz (8 ms) & tight 256 deadzone.
+        assert_eq!(
+            bbr_input_tick_interval(1.0, false),
+            INPUT_TICK_INTERVAL_NORMAL
+        );
+        assert_eq!(
+            bbr_input_tick_interval(1.3, false),
+            INPUT_TICK_INTERVAL_NORMAL
+        );
+        assert_eq!(bbr_analog_deadzone(1.2, false), ANALOG_MICRO_DEADZONE);
+
+        // Mild uplink inflation (1.3 < ratio <= 1.8): paced 60 Hz (16 ms) & deadzone 512.
+        assert_eq!(
+            bbr_input_tick_interval(1.5, false),
+            INPUT_TICK_INTERVAL_BBR_PACED
+        );
+        assert_eq!(bbr_analog_deadzone(1.5, false), ANALOG_MICRO_DEADZONE_PACED);
+        // Micro movement of 350 is suppressed while paced, allowed when clean.
+        assert!(analog_changed(1000, 1350, ANALOG_MICRO_DEADZONE));
+        assert!(!analog_changed(1000, 1350, ANALOG_MICRO_DEADZONE_PACED));
+
+        // Severe uplink inflation (> 1.8): throttled ~45 Hz (22 ms) & deadzone 512.
+        assert_eq!(
+            bbr_input_tick_interval(2.2, false),
+            INPUT_TICK_INTERVAL_BBR_THROTTLED
+        );
+        assert_eq!(
+            bbr_input_tick_interval(2.2, true),
+            INPUT_TICK_INTERVAL_BBR_THROTTLED
+        );
+        assert_eq!(bbr_analog_deadzone(2.2, false), ANALOG_MICRO_DEADZONE_PACED);
+
+        // Returning to clean ratio immediately restores normal tick rate & deadzone.
+        assert_eq!(
+            bbr_input_tick_interval(1.1, false),
+            INPUT_TICK_INTERVAL_NORMAL
+        );
+        assert_eq!(bbr_analog_deadzone(1.1, false), ANALOG_MICRO_DEADZONE);
     }
 }
