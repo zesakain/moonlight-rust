@@ -62,16 +62,26 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var videoSink: MediaCodecVideoSink? = null
     private var audioSink: AudioTrackSink? = null
     private var controllerPowerGuard: ControllerPowerGuard? = null
+    private var recoveryPowerGuard: ControllerPowerGuard? = null
     private var controllerOnlySink: CoalescingInputSink? = null
     private var controllerOnlyWatchdog: Runnable? = null
+    private var recoveryMonitor: Runnable? = null
+    @Volatile
+    private var activeSurface: Surface? = null
     private val streamStarted = AtomicBoolean(false)
     private val streamStopped = AtomicBoolean(false)
+    private val reconnecting = AtomicBoolean(false)
+    private val pendingResyncIdr = AtomicBoolean(false)
+    private val recoveryLock = Any()
+    private val recoveryState = IntArray(4)
     private val congestionHandler = Handler(Looper.getMainLooper())
     private var congestionMonitor: Runnable? = null
     @Volatile
     private var connected = false
     @Volatile
     private var lowBw1080pUnstable = false
+    @Volatile
+    private var audioResyncUntilMs = 0L
     private var activeStreamWidth: Int = 0
     private var activeStreamHeight: Int = 0
     private var activeStreamBitrateKbps: Int = 0
@@ -149,6 +159,7 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        activeSurface = holder.surface
         if (streamStarted.compareAndSet(false, true)) {
             startStreamAsync(holder.surface)
         }
@@ -159,6 +170,7 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        activeSurface = null
         stopStream()
         if (!isFinishing) {
             finish()
@@ -292,8 +304,11 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 val listener = createConnectionListener {
                     if (isControllerOnly) {
                         startControllerOnlyWatchdog()
-                    } else if (settings.adaptiveBitrate) {
-                        startCongestionMonitor(settingsRepo, bandwidthKey, settings, reqBitrate)
+                    } else {
+                        startRecoveryMonitor()
+                        if (settings.adaptiveBitrate) {
+                            startCongestionMonitor(settingsRepo, bandwidthKey, settings, reqBitrate)
+                        }
                     }
                 }
 
@@ -389,9 +404,13 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                     colorRange,
                 )
                 if (err != 0 && !streamStopped.get()) {
-                    runOnUiThread {
-                        Toast.makeText(this, "Stream connection failed (err=$err)", Toast.LENGTH_LONG).show()
-                        finish()
+                    if (!attemptAutoReconnect(err, "startConnection err=$err")) {
+                        runOnUiThread {
+                            if (!streamStopped.get() && !isFinishing) {
+                                Toast.makeText(this, "Stream connection failed (err=$err)", Toast.LENGTH_LONG).show()
+                                finish()
+                            }
+                        }
                     }
                 }
                 }
@@ -482,6 +501,23 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 // dependent compressed frames through common-c's IDR recovery path rather
                 // than skipping arbitrary P-frames and corrupting the reference chain.
                 val now = android.os.SystemClock.elapsedRealtime()
+                if (!isCodecConfig && pendingResyncIdr.compareAndSet(true, false)) {
+                    val sinceLastIdr = if (lastRefresh == 0L) Long.MAX_VALUE else now - lastRefresh
+                    val canRequestIdr = try {
+                        RustBridge.nativeIdrCooldownReadyForStream(
+                            sinceLastIdr, true, activeStreamWidth, activeStreamHeight, activeStreamBitrateKbps,
+                        )
+                    } catch (_: UnsatisfiedLinkError) {
+                        sinceLastIdr >= 2_500L
+                    }
+                    videoSink?.flushForKeyframe()
+                    if (canRequestIdr) {
+                        lastRefresh = now
+                        overloadedSince = 0
+                        StreamDiagnostics.idrRequests++
+                        return MoonBridge.DR_NEED_IDR
+                    }
+                }
                 val lowBwUnstable = lowBw1080pUnstable
                 val effectiveQueueLimit = if (lowBwUnstable) {
                     try {
@@ -602,9 +638,13 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
             }
 
             override fun playDecodedAudio(audioData: ShortArray) {
-                // Degraded-only guard: drop stale queued audio (>160ms) after a blackout so
-                // audio stays synced without underrun cascades. Zero overhead on healthy LAN.
-                if (StreamDiagnostics.connectionPoor && MoonBridge.getPendingAudioDuration() > 160) {
+                // Degraded/recovery-only guard: drop stale queued audio (>160ms) after a spike/blackout
+                // so audio stays synced without drift. Zero overhead on healthy LAN.
+                val drainingAfterSpike = audioResyncUntilMs != 0L &&
+                    android.os.SystemClock.elapsedRealtime() < audioResyncUntilMs
+                if ((StreamDiagnostics.connectionPoor || drainingAfterSpike) &&
+                    MoonBridge.getPendingAudioDuration() > 160
+                ) {
                     StreamDiagnostics.inc(Counter.AUDIO_SAMPLES_DISCARDED, audioData.size.toLong())
                     return
                 }
@@ -688,6 +728,12 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                     return
                 }
                 connected = true
+                synchronized(recoveryLock) {
+                    runCatching { RustBridge.nativeRecoveryOnConnected(recoveryState) }
+                }
+                StreamDiagnostics.recoveringStatus = ""
+                videoSink?.networkRecovering = false
+                recoveryPowerGuard?.release()
                 StreamDiagnostics.transition("CONNECTED", "mode=$operatingMode")
                 if (operatingMode != LiveStreamOverlayHost.MODE_REMOTE_DESKTOP) {
                     MoonBridge.sendControllerArrivalEvent(
@@ -706,10 +752,16 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
 
             override fun connectionTerminated(errorCode: Int) {
                 connected = false
+                if (streamStopped.get()) return
+                // Release held inputs immediately so no key/button sticks during reconnect.
+                inputDispatcher?.releaseAll()
                 StreamDiagnostics.transition("TERMINATED", "err=$errorCode")
+                if (attemptAutoReconnect(errorCode, "connectionTerminated err=$errorCode")) {
+                    return
+                }
                 StreamDiagnostics.dumpToLogcat("terminated")
                 runOnUiThread {
-                    if (!isFinishing) {
+                    if (!streamStopped.get() && !isFinishing) {
                         Toast.makeText(this@StreamingActivity, "Stream ended (code $errorCode)", Toast.LENGTH_SHORT).show()
                         finish()
                     }
@@ -809,6 +861,130 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         congestionHandler.postDelayed(monitor, 3000L)
     }
 
+    private fun startRecoveryMonitor() {
+        recoveryMonitor?.let { congestionHandler.removeCallbacks(it) }
+        val monitor = object : Runnable {
+            override fun run() {
+                if (!connected || streamStopped.get() || reconnecting.get()) return
+                val packed = try {
+                    MoonBridge.getEstimatedRttInfo()
+                } catch (_: Throwable) {
+                    -1L
+                }
+                val rtt = if (packed < 0L) -1 else (packed ushr 32).toInt()
+                val jitter = if (packed < 0L) -1 else (packed and 0xFFFFFFFFL).toInt()
+                val stallMs = StreamDiagnostics.lastFrameAgeMs()
+                val action = synchronized(recoveryLock) {
+                    try {
+                        RustBridge.nativeRecoveryObserve(
+                            recoveryState, 1_500L, rtt, jitter, stallMs, StreamDiagnostics.connectionPoor,
+                        )
+                    } catch (_: UnsatisfiedLinkError) {
+                        0
+                    }
+                }
+                when {
+                    action == 1 -> {
+                        // Hold session alive during transient spike (grace window).
+                        videoSink?.networkRecovering = true
+                        StreamDiagnostics.recoveringStatus = "RECOVERING"
+                        if (recoveryPowerGuard == null) {
+                            recoveryPowerGuard = ControllerPowerGuard(this@StreamingActivity)
+                        }
+                        recoveryPowerGuard?.acquire()
+                    }
+                    action == 2 -> {
+                        // Network stabilized after spike: clean flush + IDR + audio catchup.
+                        videoSink?.networkRecovering = false
+                        StreamDiagnostics.recoveringStatus = ""
+                        recoveryPowerGuard?.release()
+                        pendingResyncIdr.set(true)
+                        audioResyncUntilMs = android.os.SystemClock.elapsedRealtime() + 600L
+                        Log.i(TAG, "Self-healing resync triggered (rtt=${rtt}ms jitter=${jitter}ms)")
+                    }
+                    action > 100 -> {
+                        val attempt = synchronized(recoveryLock) { recoveryState[2] }
+                        scheduleReconnectWorker(action.toLong(), attempt, "blackout >12s")
+                        return
+                    }
+                }
+                congestionHandler.postDelayed(this, 1_500L)
+            }
+        }
+        recoveryMonitor = monitor
+        congestionHandler.postDelayed(monitor, 1_500L)
+    }
+
+    private fun attemptAutoReconnect(errorCode: Int, reason: String): Boolean {
+        if (streamStopped.get() || activeSurface?.isValid != true) return false
+        val delayMs: Int
+        val attempt: Int
+        synchronized(recoveryLock) {
+            delayMs = try {
+                RustBridge.nativeRecoveryOnTerminated(recoveryState, errorCode)
+            } catch (_: UnsatisfiedLinkError) {
+                0
+            }
+            attempt = recoveryState[2]
+        }
+        if (delayMs <= 0) return false
+        return scheduleReconnectWorker(delayMs.toLong(), attempt, reason)
+    }
+
+    private fun scheduleReconnectWorker(delayMs: Long, attempt: Int, reason: String): Boolean {
+        if (!reconnecting.compareAndSet(false, true)) return true
+        val surface = activeSurface
+        if (streamStopped.get() || surface == null || !surface.isValid) {
+            reconnecting.set(false)
+            return false
+        }
+        Log.w(TAG, "Self-healing auto-reconnect $attempt/3 in ${delayMs}ms ($reason)")
+        StreamDiagnostics.recoveringStatus = "RECONNECTING ($attempt/3)"
+        StreamDiagnostics.transition("RECOVERING", "attempt=$attempt/3 delay=${delayMs}ms ($reason)")
+        videoSink?.networkRecovering = true
+        if (recoveryPowerGuard == null) {
+            recoveryPowerGuard = ControllerPowerGuard(this)
+        }
+        recoveryPowerGuard?.acquire()
+
+        Thread({
+            try {
+                // Cleanly tear down only the dead native session without blocking UI or destroying inputDispatcher.
+                if (nativeOwner === this@StreamingActivity) {
+                    runCatching { MoonBridge.interruptConnection() }
+                }
+                synchronized(nativeLifecycleLock) {
+                    if (nativeOwner === this@StreamingActivity) {
+                        runCatching { MoonBridge.stopConnection() }
+                        runCatching { MoonBridge.cleanupBridge() }
+                        nativeOwner = null
+                    }
+                }
+                videoSink?.stop()
+                videoSink = null
+                audioSink?.stop()
+                audioSink = null
+
+                var waited = 0L
+                while (waited < delayMs && !streamStopped.get()) {
+                    Thread.sleep(100L)
+                    waited += 100L
+                }
+                val currentSurface = activeSurface
+                if (!streamStopped.get() && currentSurface != null && currentSurface.isValid) {
+                    reconnecting.set(false)
+                    startStreamAsync(currentSurface)
+                } else {
+                    reconnecting.set(false)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Auto-reconnect worker failed: ${t.message}")
+                reconnecting.set(false)
+            }
+        }, "MoonlightAutoReconnect").start()
+        return true
+    }
+
     private fun startControllerOnlyWatchdog() {
         controllerOnlyWatchdog?.let { congestionHandler.removeCallbacks(it) }
         val watchdog = object : Runnable {
@@ -834,6 +1010,12 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         congestionMonitor = null
         controllerOnlyWatchdog?.let { congestionHandler.removeCallbacks(it) }
         controllerOnlyWatchdog = null
+        recoveryMonitor?.let { congestionHandler.removeCallbacks(it) }
+        recoveryMonitor = null
+        reconnecting.set(false)
+        recoveryPowerGuard?.release()
+        recoveryPowerGuard = null
+        StreamDiagnostics.recoveringStatus = ""
         // Release through the still-connected input sink before shutting down.
         inputDispatcher?.releaseAll()
         connected = false

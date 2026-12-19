@@ -188,6 +188,94 @@ pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeObserveCongestio
     recommendation.unwrap_or(0) as jint
 }
 
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeRecoveryObserve(
+    env: JNIEnv,
+    _class: JClass,
+    state: JIntArray,
+    dt_ms: jlong,
+    rtt_ms: jint,
+    jitter_ms: jint,
+    frame_stall_ms: jlong,
+    poor: jboolean,
+) -> jint {
+    if env.get_array_length(&state).ok() != Some(4) {
+        return 0;
+    }
+    let mut snapshot = [0; 4];
+    if env.get_int_array_region(&state, 0, &mut snapshot).is_err() {
+        return 0;
+    }
+    let mut policy = moonlight_streaming::recovery::StreamRecoveryPolicy::from_snapshot(snapshot);
+    let action = policy.observe_health(
+        dt_ms.max(0) as u64,
+        u32::try_from(rtt_ms).ok(),
+        u32::try_from(jitter_ms).ok(),
+        frame_stall_ms.max(0) as u64,
+        poor != 0,
+    );
+    if env
+        .set_int_array_region(&state, 0, &policy.snapshot())
+        .is_err()
+    {
+        return 0;
+    }
+    match action {
+        moonlight_streaming::recovery::RecoveryAction::None => 0,
+        moonlight_streaming::recovery::RecoveryAction::HoldRecovering => 1,
+        moonlight_streaming::recovery::RecoveryAction::FlushAndResync => 2,
+        moonlight_streaming::recovery::RecoveryAction::ReconnectWithBackoff {
+            delay_ms, ..
+        } => delay_ms.min(i32::MAX as u64) as jint,
+        moonlight_streaming::recovery::RecoveryAction::Terminate => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeRecoveryOnTerminated(
+    env: JNIEnv,
+    _class: JClass,
+    state: JIntArray,
+    error_code: jint,
+) -> jint {
+    if env.get_array_length(&state).ok() != Some(4) {
+        return 0;
+    }
+    let mut snapshot = [0; 4];
+    if env.get_int_array_region(&state, 0, &mut snapshot).is_err() {
+        return 0;
+    }
+    let mut policy = moonlight_streaming::recovery::StreamRecoveryPolicy::from_snapshot(snapshot);
+    let action = policy.on_connection_terminated(error_code);
+    if env
+        .set_int_array_region(&state, 0, &policy.snapshot())
+        .is_err()
+    {
+        return 0;
+    }
+    match action {
+        moonlight_streaming::recovery::RecoveryAction::ReconnectWithBackoff {
+            delay_ms, ..
+        } => delay_ms.min(i32::MAX as u64) as jint,
+        _ => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_rust_RustBridge_nativeRecoveryOnConnected(
+    env: JNIEnv,
+    _class: JClass,
+    state: JIntArray,
+) {
+    if env.get_array_length(&state).ok() != Some(4) {
+        return;
+    }
+    let mut policy = moonlight_streaming::recovery::StreamRecoveryPolicy::default();
+    policy.on_connected();
+    let _ = env.set_int_array_region(&state, 0, &policy.snapshot());
+}
+
 fn to_jstring(env: &JNIEnv, s: &str) -> jstring {
     env.new_string(s)
         .map(|js| js.into_raw())

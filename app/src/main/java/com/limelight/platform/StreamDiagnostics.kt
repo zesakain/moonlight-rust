@@ -64,6 +64,7 @@ object StreamDiagnostics {
     @Volatile var videoCodecName: String = "—"
     @Volatile var hdrActive: Boolean = false
     @Volatile var connectionPoor: Boolean = false
+    @Volatile var recoveringStatus: String = ""
     @Volatile var idrRequests: Int = 0
     @Volatile var liveFps: Int = 0
     @Volatile var lastSubmitMs: Float = 0f
@@ -102,6 +103,12 @@ object StreamDiagnostics {
         }
     }
 
+    fun lastFrameAgeMs(): Long {
+        val last = lastRenderedAtMs
+        if (last == 0L) return 0L
+        return (android.os.SystemClock.elapsedRealtime() - last).coerceAtLeast(0L)
+    }
+
     fun perfOverlayText(): String {
         val isLive = sessionState == "CONNECTED"
         val rttPacked = if (isLive) {
@@ -123,6 +130,7 @@ object StreamDiagnostics {
         }
         val hdrTag = if (hdrActive) " HDR" else ""
         val netTag = if (connectionPoor) " ⚠POOR" else ""
+        val recTag = if (recoveringStatus.isNotEmpty()) " · ↻ $recoveringStatus" else ""
         val recentFps = if (android.os.SystemClock.elapsedRealtime() - lastRenderedAtMs > 1500) 0 else liveFps
         val fpsPart = if (videoTargetFps > 0) "$recentFps/$videoTargetFps FPS" else "$recentFps FPS"
         val resPart = if (videoWidth > 0) "${videoWidth}×${videoHeight}" else "—"
@@ -130,7 +138,7 @@ object StreamDiagnostics {
         val next = if (nextBitrateKbps > 0 && nextBitrateKbps != videoBitrateKbps) {
             " · Next: ${"%.2f".format(nextBitrateKbps / 1000f)} Mbps"
         } else ""
-        return "$resPart · $fpsPart · $videoCodecName$hdrTag$netTag\n" +
+        return "$resPart · $fpsPart · $videoCodecName$hdrTag$netTag$recTag\n" +
             "Target: ${"%.2f".format(mbps)} Mbps · RTT: $rttText · Submit: ${"%.1f".format(lastSubmitMs)}ms · Q: $pending · IDR: $idrRequests$next"
     }
 
@@ -153,6 +161,7 @@ object StreamDiagnostics {
         videoCodecName = "—"
         hdrActive = false
         connectionPoor = false
+        recoveringStatus = ""
         idrRequests = 0
         liveFps = 0
         lastSubmitMs = 0f

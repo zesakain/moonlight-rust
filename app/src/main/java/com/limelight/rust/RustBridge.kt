@@ -64,6 +64,16 @@ object RustBridge {
         goodWindows: Int,
     ): Boolean
     external fun nativeObserveCongestion(state: IntArray, activeKbps: Int, ceilingKbps: Int, rttMs: Int, poor: Boolean): Int
+    external fun nativeRecoveryObserve(
+        state: IntArray,
+        dtMs: Long,
+        rttMs: Int,
+        jitterMs: Int,
+        frameStallMs: Long,
+        poor: Boolean,
+    ): Int
+    external fun nativeRecoveryOnTerminated(state: IntArray, errorCode: Int): Int
+    external fun nativeRecoveryOnConnected(state: IntArray)
     external fun nativeDestroyController(handle: Long)
     external fun nativePointerDownComponent(handle: Long, pointerId: Int, componentId: String, x: Float, y: Float, refW: Short, refH: Short): String
     external fun nativePointerDown(handle: Long, pointerId: Int, x: Float, y: Float, refW: Short, refH: Short): String

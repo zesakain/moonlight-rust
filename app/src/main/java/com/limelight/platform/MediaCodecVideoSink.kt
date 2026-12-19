@@ -29,11 +29,18 @@ class MediaCodecVideoSink(
      * Defaults to false so LAN / high-bandwidth (>10 Mbps) behavior is 100% unchanged.
      */
     @Volatile var lowBw1080pUnstableMode: Boolean = false
+    /**
+     * Set during transient network latency/jitter spikes (`RECOVERING` state).
+     * Prevents premature 2-second decoder stall fatal teardown while waiting for an IDR.
+     * Defaults to false so normal/LAN behavior is 100% untouched.
+     */
+    @Volatile var networkRecovering: Boolean = false
     private var codec: MediaCodec? = null
     private val bufferInfo = MediaCodec.BufferInfo()
     private var outputThread: Thread? = null
     private var outputFailed = false
     private var fallbackUsed = false
+    private var healthyRenderStartMs = 0L
     private var consecutiveTimeouts = 0
     private var lastProgressMs = 0L
     private var lastPictureSubmitMs = 0L
@@ -143,9 +150,18 @@ class MediaCodecVideoSink(
                     if (lastPictureSubmitMs != 0L && now - lastPictureSubmitMs > 1_000) {
                         lastProgressMs = 0L
                     }
+                    val stallBudgetMs = if (networkRecovering) 10_000L else 2_000L
                     if (lastProgressMs != 0L &&
-                        now - lastProgressMs > 2_000
+                        now - lastProgressMs > stallBudgetMs
                     ) {
+                        if (networkRecovering) {
+                            // During a transient network spike, flush and request an IDR instead of killing the session.
+                            runCatching { decoder.flush() }
+                            lastProgressMs = 0L
+                            lastPictureSubmitMs = 0L
+                            consecutiveTimeouts = 0
+                            return false
+                        }
                         return recoverLocked("no decoded output for two seconds")
                     }
                     val inputIdx = decoder.dequeueInputBuffer(0L)
@@ -227,7 +243,17 @@ class MediaCodecVideoSink(
                     // RTP receive timestamps need not share Surface's clock.
                     // Explicitly display immediately, never schedule by those PTS.
                     decoder.releaseOutputBuffer(pendingIdx, System.nanoTime())
-                    lastProgressMs = SystemClock.elapsedRealtime()
+                    val renderedAt = SystemClock.elapsedRealtime()
+                    lastProgressMs = renderedAt
+                    if (fallbackUsed) {
+                        if (healthyRenderStartMs == 0L) {
+                            healthyRenderStartMs = renderedAt
+                        } else if (renderedAt - healthyRenderStartMs >= 30_000L) {
+                            // Sustained healthy rendering resets recovery budget for long sessions.
+                            fallbackUsed = false
+                            healthyRenderStartMs = 0L
+                        }
+                    }
                     StreamDiagnostics.recordRenderedFrame()
                 }
             }

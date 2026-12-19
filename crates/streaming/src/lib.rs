@@ -1,6 +1,7 @@
 //! Rust RTP video & audio depacketization foundation (incremental replacement for `moonlight-common-c`).
 
 pub mod latency;
+pub mod recovery;
 pub mod session_runner;
 
 pub use session_runner::{StreamRuntimeStats, UdpAudioReceiver, UdpVideoReceiver};
