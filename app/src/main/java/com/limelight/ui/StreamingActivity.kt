@@ -286,6 +286,12 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                     hdr = !isControllerOnly && settings.enableHdr,
                 )
 
+                // STREAM_CFG_AUTO (2) lets moonlight-common-c auto-detect WAN/Tailscale vs LAN
+                // and optimize FEC/pacing; 1024-byte packets prevent IP fragmentation on VPN/Tailscale.
+                // Capabilities: RFI_HEVC (0x4) | RFI_AV1 (0x40) | INTRA_REFRESH (0x80) = 0xC4
+                // so Sunshine recovers from packet loss without giant IDR bitrate spikes.
+                val videoCapabilities = if (isControllerOnly) 0 else (0x04 or 0x40 or 0x80)
+
                 val err = MoonBridge.startConnection(
                     hostAddress,
                     appVersion,
@@ -297,13 +303,13 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                     reqFps,
                     reqBitrate,
                     1024,
-                    0,
+                    2, // STREAM_CFG_AUTO
                     MoonBridge.AUDIO_CONFIGURATION_STEREO.toInt(),
                     videoFormats,
                     reqFps * 100,
                     riAesKey,
                     riAesIv,
-                    0,
+                    videoCapabilities,
                     colorSpace,
                     colorRange,
                 )
@@ -375,7 +381,11 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                     decodeUnitData.copyOf(decodeUnitLength)
                 }
                 val t0 = android.os.SystemClock.elapsedRealtimeNanos()
-                videoSink?.submitAccessUnit(slice, receiveTimeUs, isKey, isCodecConfig)
+                val ok = videoSink?.submitAccessUnit(slice, receiveTimeUs, isKey, isCodecConfig) ?: true
+                if (!ok) {
+                    StreamDiagnostics.idrRequests++
+                    return MoonBridge.DR_NEED_IDR
+                }
                 if (!isCodecConfig) {
                     val elapsedMs = (android.os.SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
                     StreamDiagnostics.recordVideoFrame(elapsedMs)
@@ -531,7 +541,11 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                 }
             }
 
-            override fun connectionStatusUpdate(connectionStatus: Int) {}
+            override fun connectionStatusUpdate(connectionStatus: Int) {
+                val poor = connectionStatus == 1 // CONN_STATUS_POOR
+                StreamDiagnostics.connectionPoor = poor
+                Log.i(TAG, "Connection quality update: ${if (poor) "POOR (high packet loss / unstable bitrate)" else "OKAY"}")
+            }
             override fun displayMessage(message: String) {
                 runOnUiThread { Toast.makeText(this@StreamingActivity, message, Toast.LENGTH_SHORT).show() }
             }

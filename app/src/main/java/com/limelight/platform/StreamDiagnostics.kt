@@ -60,6 +60,8 @@ object StreamDiagnostics {
     @Volatile var videoBitrateKbps: Int = 0
     @Volatile var videoCodecName: String = "—"
     @Volatile var hdrActive: Boolean = false
+    @Volatile var connectionPoor: Boolean = false
+    @Volatile var idrRequests: Int = 0
     @Volatile var liveFps: Int = 0
     @Volatile var lastDecodeMs: Float = 0f
 
@@ -112,11 +114,12 @@ object StreamDiagnostics {
             0
         }
         val hdrTag = if (hdrActive) " HDR" else ""
+        val netTag = if (connectionPoor) " ⚠POOR" else ""
         val fpsPart = if (videoTargetFps > 0) "$liveFps/$videoTargetFps FPS" else "$liveFps FPS"
         val resPart = if (videoWidth > 0) "${videoWidth}×${videoHeight}" else "—"
         val mbps = videoBitrateKbps / 1000f
-        return "$resPart · $fpsPart · $videoCodecName$hdrTag\n" +
-            "Bitrate: ${"%.1f".format(mbps)} Mbps · RTT: $rttText · Dec: ${"%.1f".format(lastDecodeMs)}ms · Q: $pending"
+        return "$resPart · $fpsPart · $videoCodecName$hdrTag$netTag\n" +
+            "Bitrate: ${"%.1f".format(mbps)} Mbps · RTT: $rttText · Dec: ${"%.1f".format(lastDecodeMs)}ms · Q: $pending · IDR: $idrRequests"
     }
 
     fun inc(counter: Counter, by: Long = 1L) {
@@ -136,6 +139,8 @@ object StreamDiagnostics {
         videoBitrateKbps = 0
         videoCodecName = "—"
         hdrActive = false
+        connectionPoor = false
+        idrRequests = 0
         liveFps = 0
         lastDecodeMs = 0f
         frameWindowStartMs = 0L

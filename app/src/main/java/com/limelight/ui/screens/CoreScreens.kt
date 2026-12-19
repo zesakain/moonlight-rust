@@ -433,7 +433,7 @@ fun SettingsScreen(
     val settingsRepo = remember(context) { SettingsRepository(context) }
     var bitrateKbps by remember {
         mutableStateOf(
-            settingsRepo.readStreamConfig().bitrateKbps.coerceIn(5000, 150000)
+            settingsRepo.readStreamConfig().bitrateKbps.coerceIn(1000, 150000)
         )
     }
     var videoFormat by remember { mutableStateOf(prefs.getString("video_format", "auto") ?: "auto") }
@@ -527,15 +527,15 @@ fun SettingsScreen(
                         }
                     }
 
-                    Text("Video Bitrate: ${bitrateKbps / 1000} Mbps", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                    Text("Video Bitrate: ${bitrateKbps / 1000} Mbps (1–150 Mbps)", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
                     Slider(
                         value = bitrateKbps.toFloat(),
                         onValueChange = {
-                            bitrateKbps = ((it.toInt() / 1000) * 1000).coerceIn(5000, 150000)
+                            bitrateKbps = ((it.toInt() / 1000) * 1000).coerceIn(1000, 150000)
                             prefs.edit().putInt("seekbar_bitrate_kbps", bitrateKbps).commit()
                             refreshSummary()
                         },
-                        valueRange = 5000f..150000f,
+                        valueRange = 1000f..150000f,
                     )
 
                     Text("Video Codec", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)

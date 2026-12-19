@@ -51,8 +51,8 @@ class AudioTrackSink(
         val minBuf = AudioTrack.getMinBufferSize(sampleRateHz, mask, AudioFormat.ENCODING_PCM_16BIT)
         require(minBuf > 0) { "AudioTrack.getMinBufferSize failed ($minBuf) rate=$sampleRateHz ch=$channelCount" }
         val frameBytes = samplesPerFrame * channelCount * 2
-        // Roughly 8 frames (40 ms at 5 ms/frame) of headroom, never below 2x the hardware minimum.
-        val bufferBytes = maxOf(minBuf * 2, frameBytes * 8)
+        // Roughly 12 frames (60 ms at 5 ms/frame) of jitter headroom for unstable Wi-Fi/Tailscale.
+        val bufferBytes = maxOf(minBuf * 2, frameBytes * 12)
 
         val builder = AudioTrack.Builder()
             .setAudioAttributes(
