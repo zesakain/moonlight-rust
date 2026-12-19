@@ -837,4 +837,55 @@ mod tests {
             assert_eq!(recommended_packet_size(w, h, 50_000, true, false), 1392);
         }
     }
+
+    #[test]
+    fn all_standard_profiles_respect_exact_resolution_floor_and_ceiling() {
+        // 1. 720p @ 60fps 15 Mbps LAN -> normal ceiling untouched, 1392B, no survival/low-bw override.
+        let mut lan720 = CongestionObserver::default();
+        assert_eq!(lan720.observe(15_000, 15_000, Some(5), false), None);
+        assert_eq!(
+            recommended_packet_size(1280, 720, 15_000, true, false),
+            1392
+        );
+        assert_eq!(
+            evaluate_survival_plan(15_000, Some(5), Some(1), false, 0, 5, false),
+            None
+        );
+
+        // 2. 1080p @ 60fps 50 Mbps LAN -> >30 Mbps high-bw LAN untouched, 1392B, 9-frame normal queue.
+        let mut lan1080 = CongestionObserver::default();
+        assert_eq!(lan1080.observe(50_000, 50_000, Some(4), false), None);
+        assert_eq!(
+            recommended_packet_size(1920, 1080, 50_000, true, false),
+            1392
+        );
+        assert_eq!(
+            video_queue_limit_for_stream(60, 1920, 1080, 50_000, false),
+            9
+        );
+
+        // 3. 1080p @ 60fps 8 Mbps (<10 Mbps unstable) -> floor >=500 kbps, 4-frame queue, 3.0s IDR.
+        let hint1080 =
+            evaluate_1080p_low_bw_hint(1920, 1080, 60, 8_000, Some(140), Some(30), true, 2, 0)
+                .expect("1080p 8Mbps unstable must emit hint");
+        assert!(hint1080.next_bitrate_kbps >= 500 && hint1080.next_bitrate_kbps < 8_000);
+        assert_eq!(video_queue_limit_for_stream(60, 1920, 1080, 8_000, true), 4);
+
+        // 4. 1080p @ 60fps 3 Mbps (<5 Mbps) -> 768B WAN, 3-frame queue, 3.5s IDR.
+        assert_eq!(
+            recommended_packet_size(1920, 1080, 3_000, false, false),
+            768
+        );
+        assert_eq!(video_queue_limit_for_stream(60, 1920, 1080, 3_000, true), 3);
+
+        // 5. 720p @ 15fps 150 Kbps (Survival Mode) -> 80-250 kbps floor, 512B, 6.0s IDR, audio paused.
+        let surv = evaluate_survival_plan(150, Some(300), Some(60), true, 2, 0, true)
+            .expect("720p survival must emit plan");
+        assert!(
+            (SURVIVAL_MIN_BITRATE_KBPS..=SURVIVAL_THRESHOLD_KBPS).contains(&surv.next_bitrate_kbps)
+        );
+        assert_eq!(recommended_packet_size(1280, 720, 150, false, true), 512);
+        assert!(surv.pause_client_audio);
+        assert_eq!(surv.idr_cooldown_ms, 6_000);
+    }
 }

@@ -75,20 +75,24 @@ class SettingsRepository(context: Context) {
         val key = bandwidthKey(host, config)
         val age = System.currentTimeMillis() - bandwidthPrefs.getLong("$key:time", 0)
         if (age !in 0..86_400_000L) return config.bitrateKbps
-        val stored = bandwidthPrefs.getInt(key, config.bitrateKbps)
-        // Unlock 80 kbps floor ONLY when Survival Mode is enabled or already learned <= 250 kbps.
-        val minFloor = if (config.survivalMode || stored <= 250) 80 else 500
-        return stored.coerceIn(minFloor, config.bitrateKbps)
+        // User config is source of truth for fresh sessions: never leak <500 kbps emergency
+        // survival bitrate across sessions via SharedPreferences.
+        return bandwidthPrefs.getInt(key, config.bitrateKbps).coerceIn(500, config.bitrateKbps)
     }
 
     fun saveLearnedBitrate(host: String, config: StreamConfig, bitrate: Int) {
         if (!prefs.getBoolean("adaptive_bitrate", true)) return
+        // Do not persist emergency survival bitrates (<500 kbps) across sessions.
+        if (bitrate < 500) return
         val key = bandwidthKey(host, config)
-        val minFloor = if (config.survivalMode || bitrate <= 250) 80 else 500
         bandwidthPrefs.edit()
-            .putInt(key, bitrate.coerceIn(minFloor, config.bitrateKbps))
+            .putInt(key, bitrate.coerceIn(500, config.bitrateKbps))
             .putLong("$key:time", System.currentTimeMillis())
             .apply()
+    }
+
+    fun clearLearnedOverrides() {
+        bandwidthPrefs.edit().clear().apply()
     }
 
     fun setSurvivalMode(enabled: Boolean) {

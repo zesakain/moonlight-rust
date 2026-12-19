@@ -84,6 +84,11 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var survivalModeActive = false
     @Volatile
     private var survivalRenderIntervalMs = 0L
+    // Session-scoped emergency overrides (in-memory only; never leaked to new sessions).
+    @Volatile
+    private var sessionEmergencyBitrateKbps: Int = 0
+    @Volatile
+    private var sessionEmergencyFps: Int = 0
     @Volatile
     private var audioResyncUntilMs = 0L
     private var activeStreamWidth: Int = 0
@@ -224,33 +229,37 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
         val settings = settingsRepo.readStreamConfig()
         val bandwidthKey = "$hostAddress:$httpPort:$httpsPort"
         val learnedBitrate = if (isControllerOnly) 500 else settingsRepo.learnedBitrate(bandwidthKey, settings)
-        // Strict preset isolation: NEVER silently overwrite the user's chosen resolution preset!
-        // 360p, 480p, 1440p, 4K, and Native presets stay 100% pure and untouched.
+        // User configuration is always the source of truth on a fresh session.
+        // Emergency survival/FPS overrides are strictly in-memory for the current session only.
         val reqWidth = if (isControllerOnly) 640 else settings.width
         val reqHeight = if (isControllerOnly) 360 else settings.height
         val isExact720p = !isControllerOnly && reqWidth == 1280 && reqHeight == 720
         val isExact1080p = !isControllerOnly && reqWidth == 1920 && reqHeight == 1080
-        // Survival Mode (<200 Kbps) ONLY applies to exact 720p (1280x720).
-        val isSurvivalMode = isExact720p && (settings.survivalMode || learnedBitrate <= 250)
+        val emergencyRate = sessionEmergencyBitrateKbps
+        // Survival Mode (<200 Kbps) ONLY activates on exact 720p when manually toggled ON
+        // or when the CURRENT session already collapsed <=250 kbps and is reconnecting.
+        val isSurvivalMode = isExact720p && (settings.survivalMode || (emergencyRate in 80..250))
+        val reqBitrate = when {
+            isControllerOnly -> 500
+            isSurvivalMode -> if (emergencyRate in 80..250) emergencyRate else 150
+            emergencyRate in 500..settings.bitrateKbps -> emergencyRate
+            else -> learnedBitrate.coerceIn(500, settings.bitrateKbps)
+        }
         // Dedicated <5 Mbps hacks ONLY apply to exact 1080p or exact 720p.
         val isSub5mHack = !isControllerOnly && !isSurvivalMode &&
-            (isExact1080p || isExact720p) && learnedBitrate in 251..4_999
+            (isExact1080p || isExact720p) && reqBitrate in 251..4_999
         val reqFps = when {
             isControllerOnly -> 30
             isSurvivalMode -> 15
-            isExact1080p && learnedBitrate < 10_000 -> settingsRepo.learnedLowBw1080pFps(bandwidthKey, settings)
+            sessionEmergencyFps in 30 until settings.fps && isExact1080p && reqBitrate < 10_000 -> sessionEmergencyFps
             else -> settings.fps
-        }
-        val reqBitrate = if (isSurvivalMode) {
-            if (learnedBitrate <= 250) learnedBitrate.coerceIn(80, 200) else 150
-        } else {
-            learnedBitrate
         }
         activeStreamWidth = reqWidth
         activeStreamHeight = reqHeight
         activeStreamBitrateKbps = reqBitrate
         lowBw1080pUnstable = false
         survivalModeActive = isSurvivalMode
+        StreamDiagnostics.survivalActive = isSurvivalMode
         survivalRenderIntervalMs = if (isSurvivalMode) {
             val targetFps = when {
                 reqBitrate <= 100 -> 5L
@@ -262,7 +271,6 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
             0L
         }
         if (isSurvivalMode) {
-            StreamDiagnostics.recoveringStatus = "SURVIVAL (${reqBitrate}kbps)"
             Log.i(TAG, "720p Survival Mode ACTIVE: ${reqWidth}x${reqHeight}@${reqFps} (${reqBitrate}kbps, renderEvery=${survivalRenderIntervalMs}ms, audio paused)")
         } else if (isSub5mHack) {
             Log.i(TAG, "Sub-5Mbps optimization ACTIVE for ${reqWidth}x${reqHeight}@${reqFps} (${reqBitrate}kbps)")
@@ -391,6 +399,7 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                     bitrateKbps = reqBitrate,
                     codec = if (isControllerOnly) "NO-DECODE" else settings.videoCodec.uppercase(),
                     hdr = !isControllerOnly && settings.enableHdr,
+                    configuredCapKbps = if (isControllerOnly) reqBitrate else settings.bitrateKbps,
                 )
 
                 // STREAM_CFG_AUTO (2) lets moonlight-common-c auto-detect WAN/Tailscale vs LAN
@@ -859,47 +868,13 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                     Log.w(TAG, "Rust congestion observer unavailable")
                     return
                 }
-                if (recommendation > 0) {
-                    settingsRepo.saveLearnedBitrate(bandwidthKey, settings, recommendation)
-                    StreamDiagnostics.nextBitrateKbps = recommendation
-                    Log.i(TAG, "Rust congestion policy: next bitrate ${recommendation}kbps (active=${activeKbps}kbps)")
-                }
-                // Strict preset isolation: ONLY exact 1080p (<10 Mbps) or exact 720p (<5 Mbps).
-                // 360p, 480p, 1440p, 4K, Native, and >=10 Mbps LAN are NEVER touched.
+                // Single-authority bitrate arbitration per tick (prevents ceiling/active/recommended conflicts).
                 val exact1080pLowBw = activeStreamWidth == 1920 && activeStreamHeight == 1080 && activeKbps < 10_000
                 val exact720pSub5m = activeStreamWidth == 1280 && activeStreamHeight == 720 && activeKbps in 251..4_999
-                if (exact1080pLowBw || exact720pSub5m) {
-                    val unstableNow = StreamDiagnostics.connectionPoor || jitter >= 25 || rtt >= 100
-                    lowBw1080pUnstable = unstableNow
-                    videoSink?.lowBw1080pUnstableMode = unstableNow
-                    if (exact1080pLowBw) {
-                        val hasHint = try {
-                            RustBridge.nativeEvaluate1080pLowBwHint(
-                                lowBwHint, activeStreamWidth, activeStreamHeight, settings.fps,
-                                activeKbps, rtt, jitter, StreamDiagnostics.connectionPoor, state[1], state[2],
-                            )
-                        } catch (_: UnsatisfiedLinkError) {
-                            false
-                        }
-                        if (hasHint) {
-                            val burstBitrate = lowBwHint[0]
-                            val targetFps = lowBwHint[1]
-                            if (burstBitrate > 0 && (recommendation == 0 || burstBitrate < recommendation)) {
-                                settingsRepo.saveLearnedBitrate(bandwidthKey, settings, burstBitrate)
-                                StreamDiagnostics.nextBitrateKbps = burstBitrate
-                            }
-                            if (targetFps > 0) {
-                                settingsRepo.saveLowBw1080pFps(bandwidthKey, settings, targetFps)
-                            }
-                            Log.i(
-                                TAG,
-                                "1080p <10Mbps policy: burstBitrate=${burstBitrate}kbps targetFps=$targetFps (rtt=${rtt}ms jitter=${jitter}ms)",
-                            )
-                        }
-                    }
-                }
-                // Strict isolation: evaluate Survival Mode (<200-250 kbps) ONLY on exact 720p (1280x720).
-                if (activeStreamWidth == 1280 && activeStreamHeight == 720 && (activeKbps <= 500 || settings.survivalMode)) {
+                val exact720pSurvival = activeStreamWidth == 1280 && activeStreamHeight == 720 &&
+                    (survivalModeActive || (activeKbps <= 500 && StreamDiagnostics.connectionPoor))
+
+                if (exact720pSurvival) {
                     val hasSurvival = try {
                         RustBridge.nativeEvaluateSurvivalPlan(
                             survivalPlan, activeKbps, rtt, jitter,
@@ -912,14 +887,46 @@ class StreamingActivity : ComponentActivity(), SurfaceHolder.Callback {
                         val survBitrate = survivalPlan[0]
                         val survRenderMs = survivalPlan[2].toLong()
                         val pauseAudio = survivalPlan[3] != 0
-                        if (survBitrate > 0) {
-                            settingsRepo.saveLearnedBitrate(bandwidthKey, settings, survBitrate)
+                        if (survBitrate in 80..settings.bitrateKbps) {
+                            // Session-scoped only: never overwrite persistent user profile with <500 kbps.
+                            sessionEmergencyBitrateKbps = survBitrate
                             StreamDiagnostics.nextBitrateKbps = survBitrate
                         }
                         if (survivalModeActive) {
                             videoSink?.survivalRenderIntervalMs = survRenderMs
                             if (pauseAudio) AudioMuteState.clientAudioMuted = true
                         }
+                    }
+                } else {
+                    var chosenNext = recommendation
+                    if (exact1080pLowBw || exact720pSub5m) {
+                        val unstableNow = StreamDiagnostics.connectionPoor || jitter >= 25 || rtt >= 100
+                        lowBw1080pUnstable = unstableNow
+                        videoSink?.lowBw1080pUnstableMode = unstableNow
+                        if (exact1080pLowBw) {
+                            val hasHint = try {
+                                RustBridge.nativeEvaluate1080pLowBwHint(
+                                    lowBwHint, activeStreamWidth, activeStreamHeight, settings.fps,
+                                    activeKbps, rtt, jitter, StreamDiagnostics.connectionPoor, state[1], state[2],
+                                )
+                            } catch (_: UnsatisfiedLinkError) {
+                                false
+                            }
+                            if (hasHint) {
+                                val burstBitrate = lowBwHint[0]
+                                val targetFps = lowBwHint[1]
+                                if (burstBitrate >= 500 && (chosenNext == 0 || burstBitrate < chosenNext)) {
+                                    chosenNext = burstBitrate
+                                }
+                                // Session-scoped FPS step-down only; resets cleanly on new sessions.
+                                sessionEmergencyFps = if (targetFps in 30 until settings.fps) targetFps else 0
+                            }
+                        }
+                    }
+                    if (chosenNext in 500..settings.bitrateKbps) {
+                        settingsRepo.saveLearnedBitrate(bandwidthKey, settings, chosenNext)
+                        StreamDiagnostics.nextBitrateKbps = chosenNext
+                        Log.i(TAG, "Rust congestion policy: next bitrate ${chosenNext}kbps (active=${activeKbps}kbps cap=${settings.bitrateKbps}kbps)")
                     }
                 }
                 congestionHandler.postDelayed(this, 3000L)

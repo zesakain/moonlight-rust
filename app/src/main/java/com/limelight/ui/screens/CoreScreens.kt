@@ -561,6 +561,7 @@ fun SettingsScreen(
                         onValueChange = {
                             bitrateKbps = ((it.toInt() / 250) * 250).coerceIn(500, 150000)
                             prefs.edit().putInt("seekbar_bitrate_kbps", bitrateKbps).commit()
+                            settingsRepo.clearLearnedOverrides()
                             refreshSummary()
                         },
                         valueRange = 500f..150000f,

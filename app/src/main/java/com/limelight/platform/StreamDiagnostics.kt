@@ -60,10 +60,12 @@ object StreamDiagnostics {
     @Volatile var videoHeight: Int = 0
     @Volatile var videoTargetFps: Int = 0
     @Volatile var videoBitrateKbps: Int = 0
+    @Volatile var configuredBitrateKbps: Int = 0
     @Volatile var nextBitrateKbps: Int = 0
     @Volatile var videoCodecName: String = "—"
     @Volatile var hdrActive: Boolean = false
     @Volatile var connectionPoor: Boolean = false
+    @Volatile var survivalActive: Boolean = false
     @Volatile var recoveringStatus: String = ""
     @Volatile var idrRequests: Int = 0
     @Volatile var liveFps: Int = 0
@@ -73,11 +75,20 @@ object StreamDiagnostics {
     private var frameWindowStartMs = 0L
     private var frameWindowCount = 0
 
-    fun recordVideoConfig(width: Int, height: Int, targetFps: Int, bitrateKbps: Int, codec: String, hdr: Boolean) {
+    fun recordVideoConfig(
+        width: Int,
+        height: Int,
+        targetFps: Int,
+        bitrateKbps: Int,
+        codec: String,
+        hdr: Boolean,
+        configuredCapKbps: Int = configuredBitrateKbps,
+    ) {
         videoWidth = width
         videoHeight = height
         videoTargetFps = targetFps
         videoBitrateKbps = bitrateKbps
+        if (configuredCapKbps > 0) configuredBitrateKbps = configuredCapKbps
         videoCodecName = codec
         hdrActive = hdr
     }
@@ -129,17 +140,26 @@ object StreamDiagnostics {
             0
         }
         val hdrTag = if (hdrActive) " HDR" else ""
+        val survTag = if (survivalActive) " SURVIVAL" else ""
         val netTag = if (connectionPoor) " ⚠POOR" else ""
         val recTag = if (recoveringStatus.isNotEmpty()) " · ↻ $recoveringStatus" else ""
         val recentFps = if (android.os.SystemClock.elapsedRealtime() - lastRenderedAtMs > 1500) 0 else liveFps
         val fpsPart = if (videoTargetFps > 0) "$recentFps/$videoTargetFps FPS" else "$recentFps FPS"
         val resPart = if (videoWidth > 0) "${videoWidth}×${videoHeight}" else "—"
-        val mbps = videoBitrateKbps / 1000f
-        val next = if (nextBitrateKbps > 0 && nextBitrateKbps != videoBitrateKbps) {
-            " · Next: ${"%.2f".format(nextBitrateKbps / 1000f)} Mbps"
+        val rateText = if (videoBitrateKbps in 1..999) {
+            "${videoBitrateKbps} kbps"
+        } else {
+            "${"%.2f".format(videoBitrateKbps / 1000f)} Mbps"
+        }
+        val capText = if (configuredBitrateKbps > 0 && configuredBitrateKbps != videoBitrateKbps) {
+            " (Cap: ${"%.1f".format(configuredBitrateKbps / 1000f)}M)"
         } else ""
-        return "$resPart · $fpsPart · $videoCodecName$hdrTag$netTag$recTag\n" +
-            "Target: ${"%.2f".format(mbps)} Mbps · RTT: $rttText · Submit: ${"%.1f".format(lastSubmitMs)}ms · Q: $pending · IDR: $idrRequests$next"
+        val next = if (nextBitrateKbps > 0 && nextBitrateKbps != videoBitrateKbps) {
+            val nextFmt = if (nextBitrateKbps < 1000) "${nextBitrateKbps}k" else "${"%.2f".format(nextBitrateKbps / 1000f)}M"
+            " · Next: $nextFmt"
+        } else ""
+        return "$resPart · $fpsPart · $videoCodecName$hdrTag$survTag$netTag$recTag\n" +
+            "Target: $rateText$capText · RTT: $rttText · Submit: ${"%.1f".format(lastSubmitMs)}ms · Q: $pending · IDR: $idrRequests$next"
     }
 
     fun inc(counter: Counter, by: Long = 1L) {
@@ -157,10 +177,12 @@ object StreamDiagnostics {
         videoHeight = 0
         videoTargetFps = 0
         videoBitrateKbps = 0
+        configuredBitrateKbps = 0
         nextBitrateKbps = 0
         videoCodecName = "—"
         hdrActive = false
         connectionPoor = false
+        survivalActive = false
         recoveringStatus = ""
         idrRequests = 0
         liveFps = 0
