@@ -16,6 +16,7 @@ use moonlight_transport::SecureChannel;
 mod linux_uinput;
 
 const DEFAULT_BIND: &str = "0.0.0.0:48099";
+const DEFAULT_SECRET: &str = "moonlight-rust-default";
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Platform-independent host input injector.
@@ -331,24 +332,6 @@ mod win32_injector {
     }
 }
 
-fn generate_secret() -> String {
-    const CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-    let mut seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x5EED_CAFE)
-        ^ u64::from(std::process::id()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let mut out = String::with_capacity(12);
-    for _ in 0..12 {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        let idx = (seed as usize) % CHARSET.len();
-        out.push(CHARSET[idx] as char);
-    }
-    out
-}
-
 fn pause_if_interactive(interactive: bool) {
     if interactive {
         use std::io::Write;
@@ -385,40 +368,7 @@ fn main() {
     }
 
     let interactive = secret.is_none();
-    let secret = if let Some(s) = secret {
-        if s.len() < 8 {
-            eprintln!("Refusing to start: --secret must be at least 8 characters.");
-            eprintln!(
-                "Usage: moonlight-controller-host --secret <min-8-char-secret> [--bind 0.0.0.0:48099] [--dry-run]"
-            );
-            std::process::exit(2);
-        }
-        s
-    } else {
-        use std::io::Write;
-        println!("=== Moonlight Rust Controller-Only Host ===");
-        print!("Enter pairing secret (min 8 chars, or press Enter to auto-generate): ");
-        let _ = std::io::stdout().flush();
-        let mut input = String::new();
-        if std::io::stdin().read_line(&mut input).is_ok() {
-            let trimmed = input.trim();
-            if trimmed.is_empty() {
-                generate_secret()
-            } else if trimmed.len() >= 8 {
-                trimmed.to_string()
-            } else {
-                eprintln!("Secret must be at least 8 characters.");
-                pause_if_interactive(true);
-                std::process::exit(2);
-            }
-        } else {
-            eprintln!("Refusing to start unauthenticated host service.");
-            eprintln!(
-                "Usage: moonlight-controller-host --secret <min-8-char-secret> [--bind 0.0.0.0:48099] [--dry-run]"
-            );
-            std::process::exit(2);
-        }
-    };
+    let secret = secret.unwrap_or_else(|| DEFAULT_SECRET.to_string());
 
     let socket = match UdpSocket::bind(&bind_addr) {
         Ok(s) => s,
@@ -466,11 +416,8 @@ fn main() {
         }
     };
 
-    if interactive {
-        println!("Pairing secret: {secret}");
-    }
     println!(
-        "Moonlight Rust Controller-Only Host listening on {bind_addr} (ChaCha20-Poly1305 authenticated, no video/audio)"
+        "Moonlight Rust Controller-Only Host listening on {bind_addr} (plug-and-play ready, no video/audio)"
     );
 
     let mut sessions: HashMap<SocketAddr, ClientSession> = HashMap::new();
