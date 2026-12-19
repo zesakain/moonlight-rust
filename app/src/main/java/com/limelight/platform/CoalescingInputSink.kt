@@ -1,18 +1,21 @@
 package com.limelight.platform
 
+import android.os.SystemClock
 import android.util.Log
 import java.util.ArrayDeque
+import kotlin.math.abs
 
 /**
- * Non-blocking, bounded, coalescing [StreamInputSink] wrapper for Controller-Only Mode.
+ * Standalone, non-blocking, bounded, coalescing [StreamInputSink] with a strict `< 300 Kbps`
+ * token-bucket bandwidth cap and isolated worker thread (`StandaloneInputTx`).
  *
- * Prevents high-frequency touch/analog stick events (120–240 Hz) from blocking the Android UI
- * thread or overflowing native input queues during long sessions:
- * - Analog/gamepad state: single-slot latest-state coalescing + identical-frame deduplication.
- * - Relative mouse & scroll: saturating delta accumulation.
- * - Discrete events (keyboard, mouse buttons, text): bounded FIFO (64) with drop-oldest policy.
- *
- * Used exclusively by Controller-Only Mode; normal/high-bandwidth video mode is untouched.
+ * Guarantees:
+ * - Zero shared locks or queues with video decoding/rendering (`MediaCodecVideoSink`).
+ * - Latest-state-wins coalescing + analog micro-deadzone (`256 / 32767`) + delta-only sending.
+ * - Adaptive tick rate: `120 Hz` (8 ms) normal, `60 Hz` (16 ms) when connection is `POOR`.
+ * - Hard token bucket capped at `300 Kbps` (`37_500 bytes/sec`, incl. estimated IP/UDP/ENet headers).
+ * - Reports separate live telemetry (`inputKbps`, `inputPps`, `inputPeakKbps`) to [StreamDiagnostics].
+ * - `ReleaseAll` / discrete key-up transitions never deadlock or get blocked by video stalls.
  */
 class CoalescingInputSink(
     private val delegate: StreamInputSink,
@@ -27,7 +30,24 @@ class CoalescingInputSink(
         val leftStickY: Short,
         val rightStickX: Short,
         val rightStickY: Short,
-    )
+    ) {
+        fun differsMeaningfully(other: GamepadFrame): Boolean {
+            return controllerNumber != other.controllerNumber ||
+                activeGamepadMask != other.activeGamepadMask ||
+                buttonFlags != other.buttonFlags ||
+                abs((leftTrigger.toInt() and 0xFF) - (other.leftTrigger.toInt() and 0xFF)) > 1 ||
+                abs((rightTrigger.toInt() and 0xFF) - (other.rightTrigger.toInt() and 0xFF)) > 1 ||
+                axisChanged(leftStickX, other.leftStickX) ||
+                axisChanged(leftStickY, other.leftStickY) ||
+                axisChanged(rightStickX, other.rightStickX) ||
+                axisChanged(rightStickY, other.rightStickY)
+        }
+
+        private fun axisChanged(prev: Short, next: Short): Boolean {
+            if (next.toInt() == 0 && prev.toInt() != 0) return true
+            return abs(prev.toInt() - next.toInt()) > ANALOG_MICRO_DEADZONE
+        }
+    }
 
     private sealed interface DiscreteEvent {
         data class Keyboard(val keyCode: Short, val keyAction: Byte, val modifiers: Byte, val flags: Byte) : DiscreteEvent
@@ -46,7 +66,15 @@ class CoalescingInputSink(
     private var pendingScrollH = 0
     private val discreteQueue = ArrayDeque<DiscreteEvent>(MAX_DISCRETE_QUEUE)
 
-    private val worker = Thread({ drainLoop() }, "ControllerOnlyInputTx").apply {
+    // Token bucket (<300 Kbps = 37,500 bytes/sec) + rolling 1-second telemetry (worker-thread owned).
+    private var tokens = TOKEN_BUCKET_BURST_BYTES
+    private var lastRefillMs = SystemClock.elapsedRealtime()
+    private var windowStartMs = lastRefillMs
+    private var windowBytes = 0L
+    private var windowPackets = 0L
+    private var lastTickMs = 0L
+
+    private val worker = Thread({ drainLoop() }, "StandaloneInputTx").apply {
         isDaemon = true
         start()
     }
@@ -116,8 +144,11 @@ class CoalescingInputSink(
         )
         synchronized(lock) {
             if (closed) return
-            // Skip exact duplicates when nothing is pending to eliminate redundant JNI traffic.
-            if (latestGamepad == null && frame == lastSentGamepad) return
+            val prev = lastSentGamepad
+            // Micro-deadzone + delta-only suppression: ignore unchanged/noisy analog frames.
+            if (latestGamepad == null && prev != null && !prev.differsMeaningfully(frame)) {
+                return
+            }
             latestGamepad = frame
             lock.notify()
         }
@@ -134,6 +165,7 @@ class CoalescingInputSink(
             closed = true
             discreteQueue.clear()
             latestGamepad = null
+            lastSentGamepad = null
             pendingMouseDx = 0
             pendingMouseDy = 0
             pendingScrollV = 0
@@ -151,6 +183,34 @@ class CoalescingInputSink(
             }
             discreteQueue.addLast(event)
             lock.notify()
+        }
+    }
+
+    private fun allowBytes(estimatedWireBytes: Int): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        val elapsedSec = ((now - lastRefillMs).coerceAtLeast(0L)) / 1_000.0
+        lastRefillMs = now
+        tokens = (tokens + elapsedSec * CAP_BYTES_PER_SEC).coerceAtMost(TOKEN_BUCKET_BURST_BYTES)
+        if (tokens < estimatedWireBytes) {
+            StreamDiagnostics.inc(StreamDiagnostics.Counter.INPUT_RATE_LIMITED_DROPS)
+            return false
+        }
+        tokens -= estimatedWireBytes
+        return true
+    }
+
+    private fun recordWireSent(estimatedWireBytes: Int) {
+        val now = SystemClock.elapsedRealtime()
+        windowBytes += estimatedWireBytes
+        windowPackets++
+        val elapsedMs = now - windowStartMs
+        if (elapsedMs >= 500L) {
+            val kbps = ((windowBytes * 8_000L) / (elapsedMs * 1_000L)).toInt()
+            val pps = ((windowPackets * 1_000L) / elapsedMs).toInt()
+            StreamDiagnostics.recordInputBandwidth(kbps, pps)
+            windowStartMs = now
+            windowBytes = 0L
+            windowPackets = 0L
         }
     }
 
@@ -173,6 +233,20 @@ class CoalescingInputSink(
                     }
                 }
                 if (closed) return
+
+                // Adaptive tick rate: 120 Hz (8 ms) normal, 60 Hz (16 ms) when link is POOR.
+                val minTickMs = if (StreamDiagnostics.connectionPoor) TICK_MS_DEGRADED else TICK_MS_NORMAL
+                if (discreteQueue.isEmpty()) {
+                    val elapsed = SystemClock.elapsedRealtime() - lastTickMs
+                    if (elapsed < minTickMs) {
+                        try {
+                            lock.wait(minTickMs - elapsed)
+                        } catch (_: InterruptedException) {
+                            if (closed) return
+                        }
+                        if (closed) return
+                    }
+                }
 
                 while (discreteQueue.isNotEmpty()) {
                     discreteBatch.add(discreteQueue.removeFirst())
@@ -198,8 +272,14 @@ class CoalescingInputSink(
                 }
             }
 
+            lastTickMs = SystemClock.elapsedRealtime()
+
             try {
                 for (ev in discreteBatch) {
+                    val isRelease = (ev is DiscreteEvent.Keyboard && ev.keyAction == InputProtocolConstants.KEY_UP) ||
+                        (ev is DiscreteEvent.MouseButton && !ev.down)
+                    val est = WIRE_BYTES_DISCRETE
+                    if (!isRelease && !allowBytes(est)) continue
                     when (ev) {
                         is DiscreteEvent.Keyboard ->
                             delegate.sendKeyboardInput(ev.keyCode, ev.keyAction, ev.modifiers, ev.flags)
@@ -210,28 +290,37 @@ class CoalescingInputSink(
                         is DiscreteEvent.Utf8Text ->
                             delegate.sendUtf8Text(ev.text)
                     }
+                    recordWireSent(est)
                 }
                 gamepad?.let { g ->
-                    delegate.sendControllerInput(
-                        g.controllerNumber,
-                        g.activeGamepadMask,
-                        g.buttonFlags,
-                        g.leftTrigger,
-                        g.rightTrigger,
-                        g.leftStickX,
-                        g.leftStickY,
-                        g.rightStickX,
-                        g.rightStickY,
-                    )
+                    val isNeutral = g.buttonFlags == 0 && g.leftStickX.toInt() == 0 && g.leftStickY.toInt() == 0 &&
+                        g.rightStickX.toInt() == 0 && g.rightStickY.toInt() == 0
+                    if (isNeutral || allowBytes(WIRE_BYTES_GAMEPAD)) {
+                        delegate.sendControllerInput(
+                            g.controllerNumber,
+                            g.activeGamepadMask,
+                            g.buttonFlags,
+                            g.leftTrigger,
+                            g.rightTrigger,
+                            g.leftStickX,
+                            g.leftStickY,
+                            g.rightStickX,
+                            g.rightStickY,
+                        )
+                        recordWireSent(WIRE_BYTES_GAMEPAD)
+                    }
                 }
-                if (mouseDx != 0 || mouseDy != 0) {
+                if ((mouseDx != 0 || mouseDy != 0) && allowBytes(WIRE_BYTES_MOUSE)) {
                     delegate.sendMouseMove(mouseDx.toShort(), mouseDy.toShort())
+                    recordWireSent(WIRE_BYTES_MOUSE)
                 }
-                if (scrollV != 0) {
+                if (scrollV != 0 && allowBytes(WIRE_BYTES_MOUSE)) {
                     delegate.sendMouseHighResScroll(scrollV.toShort())
+                    recordWireSent(WIRE_BYTES_MOUSE)
                 }
-                if (scrollH != 0) {
+                if (scrollH != 0 && allowBytes(WIRE_BYTES_MOUSE)) {
                     delegate.sendMouseHighResHScroll(scrollH.toShort())
+                    recordWireSent(WIRE_BYTES_MOUSE)
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "CoalescingInputSink dispatch warning: ${t.message}")
@@ -256,5 +345,15 @@ class CoalescingInputSink(
         const val TAG = "MoonlightRust"
         const val MAX_DISCRETE_QUEUE = 64
         const val WAIT_SLICE_MS = 500L
+        const val TICK_MS_NORMAL = 8L   // 120 Hz
+        const val TICK_MS_DEGRADED = 16L // 60 Hz
+        const val ANALOG_MICRO_DEADZONE = 256
+        // Hard cap < 300 Kbps (37,500 bytes/sec).
+        const val CAP_BYTES_PER_SEC = 37_500.0
+        const val TOKEN_BUCKET_BURST_BYTES = 2_400.0
+        // Conservative per-packet wire estimates including IP + UDP + ENet/encryption headers.
+        const val WIRE_BYTES_GAMEPAD = 112
+        const val WIRE_BYTES_MOUSE = 88
+        const val WIRE_BYTES_DISCRETE = 96
     }
 }
