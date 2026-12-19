@@ -20,7 +20,9 @@ It preserves full interoperability with [Sunshine](https://github.com/LizardByte
     - **`1080p <10 Mbps` & `1080p / 720p <5 Mbps` (Unstable WAN):** Exact-resolution isolated optimizations (`3–4` frame tight queue budget, `3.0–3.5s` IDR storm cooldown, `768B` WAN packets at `<5 Mbps`, latest-frame-wins deep output drain, HW **AV1 > HEVC > H.264** priority, session-scoped burst-cut bitrate) — never modifying `360p`, `480p`, `1440p`, `4K`, or `Native` presets.
     - **Ultra-Low-Bandwidth Survival Mode (`<200 Kbps` at `720p`):** Optional emergency toggle (or in-session collapse below 500 kbps on 720p) unlocking an `80–150 kbps` floor, `5–15 FPS` client render pacing, `512B` packets, `6.0s` IDR cooldown, paused client audio, and HW AV1/HEVC priority — strictly session-scoped so fresh sessions always honor user settings.
     - **Self-Healing Auto-Recovery:** `StreamRecoveryPolicy` state machine (`Healthy` → `RECOVERING` 12s grace window → clean video flush + IDR + audio resync, plus bounded 3-attempt exponential-backoff auto-reconnect `1.5s / 3.0s / 5.0s` on transient drops without hard-closing `StreamingActivity`).
-  - Live **Performance Overlay HUD** (`Resolution · Live/Target FPS · Codec/HDR/SURVIVAL · Target & Cap Bitrate · RTT ± jitter · Submit ms · Queue · IDR · RECOVERING`).
+    - **BBR-Inspired Congestion Estimation (`latency.rs` `BbrEstimator`):** Client-side model inspired by Google's BBR algorithm (*Cardwell et al.* — no wire-protocol changes). Tracks a 10s windowed `RTprop` (min-RTT) baseline, `BtlBw` (max delivered kbps without backlog), and `rtt_ratio = current_rtt / RTprop`. Requires sustained `rtt_ratio > 1.6` **corroborated by** real packet loss or video queue backlog for 2 consecutive windows before confirming `RECOVERING`, preventing false positives from dense input RTT spikes.
+  - **Standalone `<300 Kbps` Virtual Input Channel (`controller_client.rs`):** Dedicated thread and UDP socket isolated from video decode/render, latest-state-wins coalescing, analog micro-deadzone (`256` clean / `512` paced), `24_000 B/s` token-bucket hard cap (`ReleaseAll` always bypasses so buttons never stick), and BBR-style adaptive tick pacing (`120 Hz` clean when `rtt_ratio <= 1.3`, `60 Hz` when `1.3 < rtt_ratio <= 1.8`, `~45 Hz` when `> 1.8`). Verified via `input_bandwidth_soak` under extreme button/analog/mouse spam (`~219 Kbps` avg, `246 Kbps` peak, zero deadlock/blocking).
+  - Live **Performance Overlay HUD** (`Resolution · Live/Target FPS · Codec/HDR/SURVIVAL · Vid Bitrate & Cap · In Kbps (pps) · RTT ± jitter (min RTprop ×ratio) · Submit ms · Queue · IDR · RECOVERING`).
   - **Enable HDR** (HEVC/AV1 10-bit Main10 + Rec.2020 + Full Range).
   - **Pause Touch Cursor** quick toggle so empty-space touches never interfere while gaming with the virtual controller.
   - **Touchscreen Trackpad & Physical Mouse** (1-finger drag move, 1-finger tap left-click, 2-finger tap right-click, 2-finger drag vertical/horizontal scroll, plus USB/Bluetooth mouse support).
@@ -58,8 +60,8 @@ moonlight-rust/
 │   ├── virtual-controller/       # Multi-touch runtime, pixel-space circular sticks, component-targeted dispatch
 │   ├── controller-editor-core/   # Undo/redo, grid snap, safe-area clamping, alignment, JSON import/export
 │   ├── protocol/                 # NvHTTP XML parser, RTSP/1.0 codec, GameStream binary wire encoder, ReplayGuard
-│   ├── transport/                # ChaCha20-Poly1305 encrypted UDP channel, coalescing ControllerOnlySession, mDNS/mTLS/WOL
-│   ├── streaming/                # RFC 3550 RTP depacketizers, latency/congestion/survival policies, StreamRecoveryPolicy
+│   ├── transport/                # ChaCha20-Poly1305 UDP channel, <300 Kbps coalescing & BBR-paced ControllerOnlySession, mDNS/mTLS/WOL
+│   ├── streaming/                # RFC 3550 RTP depacketizers, latency/BbrEstimator/congestion/survival policies, StreamRecoveryPolicy
 │   ├── session/                  # Operating mode & MediaPipelineConfig lifecycle state machine
 │   └── android-bridge/           # JNI (`jni` 0.21) & C-ABI cdylib (`libmoonlight_android_bridge.so`)
 ├── host/
