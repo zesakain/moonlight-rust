@@ -5,7 +5,7 @@
 [![Nightly APK Release](https://github.com/zesakain/moonlight-rust/actions/workflows/nightly-release.yml/badge.svg)](https://github.com/zesakain/moonlight-rust/actions/workflows/nightly-release.yml)
 [![Dynamic Release](https://github.com/zesakain/moonlight-rust/actions/workflows/release.yml/badge.svg)](https://github.com/zesakain/moonlight-rust/actions/workflows/release.yml)
 
-**Moonlight Rust** is an independent, **Zero-Java** (pure Kotlin + Rust + Jetpack Compose) evolution of Moonlight Android into a low-latency game streaming client, remote desktop client, and universal programmable virtual controller platform for Android.
+**Moonlight Rust** is an independent, **Zero(.java)** (pure Kotlin + Rust + Jetpack Compose) evolution of Moonlight Android into a low-latency game streaming client, remote desktop client, and universal programmable virtual controller platform for Android.
 
 It preserves full interoperability with [Sunshine](https://github.com/LizardByte/Sunshine), Apollo, and GameStream-compatible hosts while running core input, profile, editor, protocol, transport, and discovery logic inside a modular Rust workspace (`libmoonlight_android_bridge.so`) paired with a Jetpack Compose + AGSL + Custom Canvas Android UI.
 
